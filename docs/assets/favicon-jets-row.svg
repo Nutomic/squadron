@@ -1,7 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#eef4fb"/>
-  <!-- three delta jets side by side, staggered -->
-  <g fill="#c3d8ea"><path d="M16 14 10 28l6-4 6 4Z"/></g>
-  <g fill="#9dbfdd"><path d="M32 22 26 36l6-4 6 4Z"/></g>
-  <g fill="#7aa7d9"><path d="M48 14 42 28l6-4 6 4Z"/></g>
-</svg>
