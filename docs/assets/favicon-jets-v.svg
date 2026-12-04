@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect width="64" height="64" rx="14" fill="#eef4fb"/>
+  <!-- three delta-wing jets in V formation, leader front -->
+  <g fill="#7aa7d9">
+    <path d="M32 40 26 52l6-4 6 4Z"/>
+  </g>
+  <g fill="#9dbfdd">
+    <path d="M14 22 8 34l6-4 6 4Z"/>
+    <path d="M50 22 44 34l6-4 6 4Z"/>
+  </g>
+  <g fill="#c3d8ea">
+    <path d="M24 12 18 24l6-4 6 4Z"/>
+    <path d="M40 12 34 24l6-4 6 4Z"/>
+  </g>
+</svg>

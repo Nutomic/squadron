@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect width="64" height="64" rx="14" fill="#eef4fb"/>
+  <!-- three jets at the corners of a larger triangle: leader at apex, two wingmen at the base -->
+  <g transform="translate(32 33) scale(0.78) translate(-32 -33)">
+    <g fill="#5f92c4"><path d="M32 4 18 32l14-8 14 8Z"/></g>
+    <g fill="#8fb4d6">
+      <path d="M14 34 0 62l14-8 14 8Z"/>
+      <path d="M50 34 36 62l14-8 14 8Z"/>
+    </g>
+  </g>
+</svg>
