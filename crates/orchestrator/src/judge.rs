@@ -155,7 +155,6 @@ pub struct JudgeRepsOutcome {
     pub operative: Option<JudgeVerdict>,
     pub rep_winners: Vec<JudgeRepOutcome>,
     pub total_cost_usd: Option<f64>,
-    pub attempted_reps: usize,
     pub last_error: Option<String>,
 }
 
@@ -184,7 +183,6 @@ pub async fn run_judge_reps(
         operative: None,
         rep_winners: Vec::new(),
         total_cost_usd: None,
-        attempted_reps: 0,
         last_error: None,
     };
     if reps == 0 || reports.is_empty() {
@@ -215,7 +213,6 @@ pub async fn run_judge_reps(
     // exactly like the per-attempt ladder timeouts do.
     let timed_out = timeout(deadline, async {
         for rep in 0..reps {
-            outcome.attempted_reps += 1;
             let result = if rep == 0 {
                 run_judge_ladder(
                     client, session, brief, reports, extracts, images, contexts, deadline,
