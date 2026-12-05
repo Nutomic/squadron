@@ -1300,8 +1300,8 @@ async fn header_star_svg_is_intrinsically_sized() {
         assert_eq!(res.status(), StatusCode::OK);
         let html = body_string(res.into_body()).await;
         assert!(
-            html.contains(r#"width="20" height="20" viewBox="0 0 20 20""#),
-            "header star needs intrinsic dimensions on {uri}: {html}"
+            html.contains(r#"width="20" height="20" viewBox="0 0 64 64""#),
+            "header logo needs intrinsic dimensions on {uri}: {html}"
         );
     }
 }
