@@ -6,6 +6,9 @@
     <a href="/runs" class="text-sm text-base-content/65 hover:text-base-content">&larr; Runs</a>
     <span class="text-base-content/25">/</span>
     <h1 class="font-mono text-[15px] font-semibold">{{ run_id }}</h1>
+    {% if !judge_agreement.is_empty() %}
+    <span class="chip chip-no-dot chip-neutral" title="Judge reps agreeing with the winner over valid reps">judge agreement {{ judge_agreement }}</span>
+    {% endif %}
     {% if status == "judged" %}<span class="chip chip-success">judged</span>
     {% else if status == "partial" %}<span class="chip chip-warning">partial</span>
     {% else if status == "promoted" %}<span class="chip chip-winner">promoted</span>

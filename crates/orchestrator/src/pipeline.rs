@@ -437,6 +437,7 @@ async fn execute_run(
                 decompose_cost,
                 final_status,
                 judge::JudgeRung::Deterministic.label(),
+                "[]",
             )
             .await;
         }
@@ -2004,9 +2005,13 @@ async fn run_judge_phase(
     // F29/F35b: judge failures are lane-level degradations, never run-level
     // ones. Exhaust the flash+images → deepseek text-only ladder, then fall
     // back to a deterministic winner so the run still finishes with F27 status.
-    let (verdict, judge_cost, rung) = if let Some(llm) = &ctx.machine_llm {
+    // Track C: the judge runs `judge_reps` independent times over the SAME
+    // validated lane set; the first rep whose verdict gates is the operative
+    // one (identical downstream behavior), and every gated rep's winner lane
+    // is persisted so the run page can show the agreement rate.
+    let (verdict, judge_cost, rung, verdicts_json) = if let Some(llm) = &ctx.machine_llm {
         let images = collect_lane_screenshot_images(&ctx.config.data_dir, run_id, validated).await;
-        match judge::run_judge_ladder(
+        let outcome = judge::run_judge_reps(
             llm,
             &llm_gateway::machine_session_id(run_id),
             &brief,
@@ -2015,16 +2020,38 @@ async fn run_judge_phase(
             &images,
             &contexts,
             ctx.config.judge_deadline,
+            ctx.config.judge_reps,
         )
-        .await
-        {
-            Ok(result) => (result.output, result.cost_usd, result.rung.label()),
-            Err(e) => {
-                tracing::warn!(run_id, error = %e, "judge ladder exhausted; deterministic verdict");
+        .await;
+        match outcome.operative {
+            Some(result) => {
+                if outcome.rep_winners.len() < ctx.config.judge_reps {
+                    tracing::warn!(
+                        run_id,
+                        gated_reps = outcome.rep_winners.len(),
+                        reps = ctx.config.judge_reps,
+                        "some judge reps failed gating; first gated rep is operative"
+                    );
+                }
+                let json =
+                    serde_json::to_string(&outcome.rep_winners).unwrap_or_else(|_| "[]".to_owned());
+                (
+                    result.output,
+                    outcome.total_cost_usd,
+                    result.rung.label(),
+                    json,
+                )
+            }
+            None => {
+                let reason = outcome
+                    .last_error
+                    .unwrap_or_else(|| "all judge reps failed".to_owned());
+                tracing::warn!(run_id, error = %reason, "judge reps exhausted; deterministic verdict");
                 (
                     fallback_verdict(validated, "all judge attempts failed"),
                     Some(0.0),
                     judge::JudgeRung::Deterministic.label(),
+                    "[]".to_owned(),
                 )
             }
         }
@@ -2033,6 +2060,7 @@ async fn run_judge_phase(
             fallback_verdict(validated, "no machine LLM"),
             Some(0.0),
             judge::JudgeRung::Deterministic.label(),
+            "[]".to_owned(),
         )
     };
     persist_judge_verdict(
@@ -2043,6 +2071,7 @@ async fn run_judge_phase(
         decompose_cost,
         final_status,
         rung,
+        &verdicts_json,
     )
     .await
 }
@@ -2055,6 +2084,9 @@ async fn persist_judge_verdict(
     decompose_cost: Option<f64>,
     final_status: &str,
     rung: &str,
+    // Track C: JSON array of per-rep winner lane ids (null winner allowed);
+    // empty when the verdict came from the deterministic fallback.
+    verdicts_json: &str,
 ) -> Result<(), String> {
     let ts = now_ms();
     // compute total cost from lanes + judge
@@ -2093,6 +2125,12 @@ async fn persist_judge_verdict(
     if let Ok(json) = serde_json::to_string(&verdict.case_fulfillment) {
         let _ = ctx.store.set_judge_brief_fulfillment(run_id, &json).await;
     }
+    // Track C: persist the per-rep judge verdicts (best-effort; the run's
+    // verdict itself stays the source of truth).
+    let _ = ctx
+        .store
+        .set_run_judge_verdicts(run_id, verdicts_json)
+        .await;
     for l in &lanes {
         let _ = ctx
             .store

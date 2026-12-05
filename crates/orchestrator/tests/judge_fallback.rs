@@ -338,14 +338,25 @@ async fn primary_judge_400_uses_deepseek_text_only() {
     assert_eq!(final_run.status, "judged");
     assert!(final_run.winner_lane.is_some());
     let calls = judge_calls(&stub);
-    assert_eq!(calls.len(), 2, "flash image then deepseek text: {calls:?}");
+    // Track C: rep 1 is flash-image (400) then deepseek text (operative);
+    // reps 2 and 3 fail their primary-only attempts (400) and don't count.
+    assert_eq!(calls.len(), 4, "rep 1 ladder + 2 failed reps: {calls:?}");
     assert_eq!(calls[0]["model"], json!(JUDGE_MODEL));
     assert_eq!(calls[1]["model"], json!(JUDGE_TEXT_FALLBACK_MODEL));
+    assert_eq!(calls[2]["model"], json!(JUDGE_MODEL));
+    assert_eq!(calls[3]["model"], json!(JUDGE_MODEL));
     assert!(calls[0]["messages"][1]["content"].is_array());
     assert!(
         calls[1]["messages"][1]["content"].is_string(),
         "deepseek is text-only on 2026-11-25 probes"
     );
+    // Only the gated rep (rep 1's text-only verdict) is recorded.
+    let verdicts = store
+        .get_run_judge_verdicts(&final_run.id)
+        .await
+        .unwrap()
+        .unwrap_or_default();
+    assert_eq!(store::parse_judge_verdicts(&verdicts), vec![Some(0)]);
     assert_rung(&store, &final_run, "deepseek-v4.1-flash text-only").await;
     assert_no_run_failed(&store, &final_run).await;
 }
@@ -433,7 +444,22 @@ async fn all_judge_rungs_failing_still_yields_partial_with_fallback_winner() {
         "validated"
     );
     assert_eq!(lanes.iter().find(|l| l.idx == 1).unwrap().state, "failed");
-    assert_eq!(judge_calls(&stub).len(), 2, "both rungs were attempted");
+    assert_eq!(
+        judge_calls(&stub).len(),
+        4,
+        "rep 1's two rungs + reps 2/3 primary attempts"
+    );
+    // No rep gated: the verdicts JSON stays empty, agreement has no data.
+    let verdicts = store
+        .get_run_judge_verdicts(&final_run.id)
+        .await
+        .unwrap()
+        .unwrap_or_default();
+    assert_eq!(
+        store::parse_judge_verdicts(&verdicts),
+        Vec::<Option<i64>>::new()
+    );
+    assert_eq!(store::judge_agreement_label(&verdicts, Some(0)), "");
     assert_rung(&store, &final_run, "deterministic_fallback").await;
 }
 
@@ -475,9 +501,18 @@ async fn judge_output_with_injection_markers_advances_the_ladder() {
     assert_eq!(final_run.status, "judged");
     assert!(final_run.winner_lane.is_some());
     let calls = judge_calls(&stub);
-    assert_eq!(calls.len(), 2, "marker rung rejected, ladder advanced");
+    // Track C: rep 1 = marker rung (scan-rejected) then deepseek text
+    // (operative); reps 2 and 3 answer their primary attempts cleanly and
+    // count as agreeing reps.
+    assert_eq!(
+        calls.len(),
+        4,
+        "marker rung rejected, ladder advanced: {calls:?}"
+    );
     assert_eq!(calls[0]["model"], json!(JUDGE_MODEL));
     assert_eq!(calls[1]["model"], json!(JUDGE_TEXT_FALLBACK_MODEL));
+    assert_eq!(calls[2]["model"], json!(JUDGE_MODEL));
+    assert_eq!(calls[3]["model"], json!(JUDGE_MODEL));
     let verdict = final_run.judge_verdict.clone().unwrap_or_default();
     assert!(
         !verdict.contains("[INJECTION?]"),

@@ -1300,8 +1300,8 @@ async fn header_star_svg_is_intrinsically_sized() {
         assert_eq!(res.status(), StatusCode::OK);
         let html = body_string(res.into_body()).await;
         assert!(
-            html.contains(r#"width="20" height="20" viewBox="0 0 20 20""#),
-            "header star needs intrinsic dimensions on {uri}: {html}"
+            html.contains(r#"width="20" height="20" viewBox="0 0 64 64""#),
+            "header logo (jets formation) needs intrinsic dimensions on {uri}: {html}"
         );
     }
 }
@@ -1489,5 +1489,49 @@ async fn sse_stream_ends_when_hub_reports_terminal_status() {
     assert!(
         frames.len() >= 2,
         "initial snapshot plus a wake-driven update expected"
+    );
+}
+
+/// Track C: the run gallery page shows the judge agreement chip, and the
+/// runs table carries a per-run agreement line.
+#[tokio::test]
+async fn agreement_renders_on_gallery_and_runs_table() {
+    let (app, store) = app().await;
+    let run = store.create_run("brief", 3, 100).await.unwrap();
+    store
+        .finish_run(&run.id, "judged", "Winner.", 0, Some(1.0), 200)
+        .await
+        .unwrap();
+    store
+        .set_run_judge_verdicts(&run.id, "[0, 0, 1]")
+        .await
+        .unwrap();
+
+    let gallery = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/{}", run.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gallery.status(), StatusCode::OK);
+    let html = body_string(gallery.into_body()).await;
+    assert!(
+        html.contains("judge agreement 2/3"),
+        "gallery must render the agreement chip: {html}"
+    );
+
+    let runs = app
+        .clone()
+        .oneshot(Request::builder().uri("/runs").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let html = body_string(runs.into_body()).await;
+    assert!(
+        html.contains("Judge agreement") && html.contains("2/3"),
+        "runs table must carry the per-run agreement line: {html}"
     );
 }
