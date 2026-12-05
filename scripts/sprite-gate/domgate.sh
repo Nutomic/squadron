@@ -21,6 +21,12 @@
 # DOMGATE_CHROMIUM overrides the chromium binary; DOMGATE_TIMEOUT overrides
 # the per-page chromium timeout in seconds (default 30). See README.md for
 # wiring around the lab server and the self-test mode.
+#
+# Binary discovery: PATH first (chromium, chromium-browser, google-chrome,
+# google-chrome-stable), then the playwright user-space cache
+# (~/.cache/ms-playwright/chromium-*/chrome-linux*/chrome). The headless run
+# passes --no-sandbox: the gate runs as a non-root user in containers/sprites
+# where the setuid sandbox helper is unavailable.
 
 set -u
 
@@ -97,9 +103,21 @@ else
             break
         fi
     done
+    if [ -z "$chromium_bin" ] && [ -n "${HOME:-}" ]; then
+        # Playwright user-space cache: ~/.cache/ms-playwright/chromium-*/chrome-linux*/chrome
+        for candidate in "$HOME"/.cache/ms-playwright/chromium-*/chrome-linux*/chrome; do
+            if [ -x "$candidate" ]; then
+                chromium_bin=$candidate
+                break
+            fi
+        done
+    fi
     [ -n "$chromium_bin" ] || fail "chromium not found (set DOMGATE_CHROMIUM)"
 fi
-chromium_timeout=${DOMGATE_TIMEOUT:-30}
+# The virtual-time budget can cost real wall-clock time on slow containers
+# (measured ~40s for budget=12000 here), so the default per-page timeout is
+# generous; DOMGATE_TIMEOUT overrides it.
+chromium_timeout=${DOMGATE_TIMEOUT:-90}
 command -v timeout >/dev/null 2>&1 || fail "coreutils timeout not found"
 
 # Strip one trailing slash so "<base><path>" never doubles up.
@@ -145,7 +163,8 @@ gate_path() {
     # The plain fetch above carries the status assertion; --dump-dom only
     # shows whether the page rendered (chromium exits 0 even on 4xx bodies).
     if ! timeout "$chromium_timeout" "$chromium_bin" \
-            --headless=new --disable-gpu --dump-dom --virtual-time-budget=12000 \
+            --headless=new --no-sandbox --no-zygote --disable-gpu --disable-dev-shm-usage \
+            --dump-dom --virtual-time-budget=12000 \
             "$url" >"$dom" 2>/dev/null || [ ! -s "$dom" ]; then
         rm -f "$dom"
         fail "chromium produced no DOM for $url (timeout or crash)"
