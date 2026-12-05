@@ -356,8 +356,8 @@ async fn judge_verdicts_roundtrip_and_agreement_math() {
         "label carries the operative rung for the gallery line"
     );
 
-    // Null winners are legal entries and count as "agreeing" only with a
-    // null operative winner.
+    // Null winners are legal entries, but a run WITHOUT an operative winner
+    // has nothing to agree on: no rate, no label (never fabricated "n/n").
     let with_null = store::parse_judge_verdicts("[null, 0]");
     assert_eq!(
         with_null,
@@ -373,9 +373,14 @@ async fn judge_verdicts_roundtrip_and_agreement_math() {
         ]
     );
     assert_eq!(store::judge_agreement(&with_null, Some(0)), Some(0.5));
+    assert!(
+        store::judge_agreement(&with_null, None).is_none(),
+        "no operative winner: no agreement to report"
+    );
     assert_eq!(
         store::judge_agreement_label("[null, null]", None),
-        "2/2".to_owned()
+        String::new(),
+        "null winner + null reps renders as missing data"
     );
     // Unparsable content degrades to no data.
     assert!(store::parse_judge_verdicts("not json").is_empty());
@@ -734,4 +739,49 @@ async fn leaderboard_groups_judged_runs_by_n_lanes() {
         groups[1].mean_agreement, None,
         "no verdicts persisted -> no agreement data"
     );
+}
+
+/// Track D: the win-rate spread denominator is the count of runs with a
+/// KNOWN winner model — runs whose winner lane lacks impl_model (legacy
+/// rows) don't shrink every share and fake a spread out of missing data.
+async fn seeded_judged_run(store: &Store, brief: &str, created: i64) -> store::Run {
+    let run = store.create_run(brief, 3, created).await.unwrap();
+    store.insert_lane(&run.id, 0, "{}").await.unwrap();
+    store
+        .finish_run(&run.id, "judged", "Winner.", 0, Some(1.0), created + 100)
+        .await
+        .unwrap();
+    run
+}
+
+#[tokio::test]
+async fn win_rate_spread_uses_known_winner_denominator() {
+    let store = Store::connect_in_memory().await.unwrap();
+    store.migrate().await.unwrap();
+
+    // Two glm winners, one deepseek winner, one winner with NO impl_model.
+    let a1 = seeded_judged_run(&store, "a1", 100).await;
+    store
+        .start_impl(&a1.id, 0, "sprite", "url", "glm-5.3-flash", 0, 0)
+        .await
+        .unwrap();
+    let a2 = seeded_judged_run(&store, "a2", 150).await;
+    store
+        .start_impl(&a2.id, 0, "sprite", "url", "glm-5.3-flash", 0, 0)
+        .await
+        .unwrap();
+    let a3 = seeded_judged_run(&store, "a3", 175).await;
+    store
+        .start_impl(&a3.id, 0, "sprite", "url", "deepseek-v4.1-flash", 0, 0)
+        .await
+        .unwrap();
+    // a4's winner lane exists but was never started (impl_model stays NULL).
+    let _a4 = seeded_judged_run(&store, "a4", 200).await;
+
+    let groups = store.leaderboard().await.unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].runs, 4, "the no-model run is still a judged run");
+    // Shares over KNOWN winners: glm 2/3, deepseek 1/3 -> spread 1/3
+    // (not 2/4 - 1/4 = 1/4, which shrinks every share and fakes 25%).
+    assert_eq!(groups[0].win_rate_spread, Some(1.0 / 3.0));
 }

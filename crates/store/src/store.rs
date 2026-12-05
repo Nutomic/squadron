@@ -844,12 +844,17 @@ impl Store {
                     (group.agreement_n > 0).then(|| group.agreement_sum / group.agreement_n as f64);
                 // Win-rate spread: how unevenly the group's wins fall across
                 // the winners' implementer models (max share minus min share).
-                // Fewer than two distinct known models means nothing to spread.
+                // The denominator is the count of runs with a KNOWN winner
+                // model — a run whose winner lane lacks impl_model (legacy
+                // rows) would otherwise shrink every share and fake a spread
+                // out of the missing data. Fewer than two distinct known
+                // models means nothing to spread.
                 group.win_rate_spread = if group.model_wins.len() >= 2 {
+                    let known_wins: usize = group.model_wins.values().sum();
                     let shares = group
                         .model_wins
                         .values()
-                        .map(|wins| *wins as f64 / group.runs as f64);
+                        .map(|wins| *wins as f64 / known_wins as f64);
                     let max = shares.clone().fold(f64::MIN, f64::max);
                     let min = shares.fold(f64::MAX, f64::min);
                     Some(max - min)
@@ -1011,6 +1016,9 @@ fn judge_agreement_core(
     verdicts: &[JudgeRepRecord],
     winner_lane: Option<i64>,
 ) -> Option<(f64, usize)> {
+    // No operative winner ⇒ no agreement to report (never fabricate "n/n"
+    // against a null winner).
+    winner_lane?;
     let operative_rung = verdicts.first()?.rung.as_deref();
     let eligible: Vec<&JudgeRepRecord> = match operative_rung {
         Some(rung) => verdicts
