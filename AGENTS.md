@@ -6,6 +6,13 @@ Guidance for AI coding agents working in this repository. Read this before makin
 
 Squadron: a Rust control plane that runs N parallel AI implementer/validator agent lanes on Fly.io Sprites, judges results, and serves a live gallery dashboard. Six-crate workspace: `squadron` (axum app + Askama/htmx/Svelte island), `orchestrator` (pipeline, state machine, screenshots, artifacts, harness), `prompts` (role prompts, schema gate, injection scan), `sprites_client` (typed `sprite` CLI wrapper + mocks), `llm_gateway` (machine-side LLM client), `store` (SQLx/SQLite).
 
+## Sprite worker model choice
+
+Agent workers on Fly.io Sprites (see `scripts/sprite-swarm/`) run opencode
+with model `swarm/glm-5.3-flash` via the sprites.dev gateway — set in each
+sprite's `opencode.json` (`"model": "swarm/glm-5.3-flash"`). This is the
+mandatory worker model for all sprite-based agent sessions in this repo.
+
 ## Build & test (fast machine required)
 
 All cargo commands need a real multi-core box — this repo's development happens on Fly.io Sprites (8-core), NOT on a slow local laptop. If you are on a slow machine: make changes carefully, but do not run cargo; flag anything needing compile verification as "needs gate in sprite".
