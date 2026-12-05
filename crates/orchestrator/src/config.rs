@@ -7,6 +7,14 @@ pub struct PipelineConfig {
     pub impl_deadline: Duration,
     pub val_deadline: Duration,
     pub judge_deadline: Duration,
+    /// Track A: the TOTAL wall-clock budget for one lane across every phase
+    /// (implementer attempts, revision passes, validator attempts, requeue
+    /// waits). Checked before each NEW phase starts — a running phase is
+    /// never aborted mid-flight; only pre-empted before it begins. Exhausting
+    /// the budget stops the lane with the fixed error "lane budget
+    /// exhausted" (excluded from the judge set, same path as the other stop
+    /// conditions).
+    pub lane_total_deadline: Duration,
     pub retries_per_lane: usize,
     pub data_dir: std::path::PathBuf,
     pub gateway_connector_id: String,
@@ -81,9 +89,10 @@ impl Default for PipelineConfig {
         Self {
             n_lanes: 8,
             max_running_slots: DEFAULT_MAX_CONCURRENT_LANES,
-            impl_deadline: Duration::from_secs(60 * 60),
-            val_deadline: Duration::from_secs(30 * 60),
+            impl_deadline: Duration::from_secs(10 * 60),
+            val_deadline: Duration::from_secs(6 * 60),
             judge_deadline: Duration::from_secs(15 * 60),
+            lane_total_deadline: Duration::from_secs(20 * 60),
             retries_per_lane: 1,
             data_dir: std::path::PathBuf::from("/data"),
             gateway_connector_id: DEFAULT_GATEWAY_CONNECTOR_ID.to_owned(),

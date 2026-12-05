@@ -29,6 +29,44 @@ use crate::sse::SseHub;
 
 const MAX_REVISIONS: i64 = 2;
 
+/// Track A: the lane-total budget check — `started_ms` is the lane's run_lane
+/// entry time; the budget covers every phase (implementer attempts, revision
+/// passes, validator attempts, requeue waits). A phase already running is
+/// never aborted mid-flight; the check only pre-empts a phase before it
+/// starts.
+fn lane_budget_exhausted(started_ms: i64, budget: Duration) -> bool {
+    now_ms() - started_ms >= budget.as_millis() as i64
+}
+
+/// Track A: the lane-total budget stop path — the same terminal bookkeeping
+/// as the other stop conditions (lane error, Failed state, sprite destroyed,
+/// best-effort). The lane is excluded from the judge set exactly like them.
+async fn stop_lane_budget(ctx: &Arc<PipelineCtx>, run_id: &str, idx: i64) -> Result<(), String> {
+    let error = "lane budget exhausted".to_owned();
+    let _ = ctx
+        .store
+        .append_lane_event(
+            run_id,
+            idx,
+            now_ms(),
+            "log",
+            &format!(
+                "{error}; lane excluded from judge set (lane total budget: {}ms)",
+                ctx.config.lane_total_deadline.as_millis()
+            ),
+        )
+        .await;
+    let _ = ctx.store.set_lane_error(run_id, idx, &error).await;
+    let _ = transition(ctx, run_id, idx, LaneState::Failed).await;
+    if let Ok(Some(l)) = ctx.store.get_lane(run_id, idx).await {
+        if let Some(name) = l.sprite_name {
+            let _ = ctx.sprite.destroy(&name).await;
+        }
+    }
+    publish(ctx, run_id).await;
+    Err(error)
+}
+
 #[derive(Debug, Clone)]
 pub struct PipelineCtx {
     pub store: Store,
@@ -485,11 +523,18 @@ async fn run_lane(
     // tighter retry cap.
     let mut slot_requeues = 0;
     let mut rate_limit_requeues = 0;
+    // Track A: the lane-total budget is measured from run_lane entry and
+    // pre-empts every new phase (implementer attempt, validator attempt,
+    // revision pass) but never aborts a phase mid-flight.
+    let lane_started_ms = now_ms();
 
     // --- Implementer phase (F9): sprite creation + implementer session +
     // 200 gate + artifacts. ONLY implementer-phase failures destroy the
     // sprite and recreate it.
     let phase = loop {
+        if lane_budget_exhausted(lane_started_ms, ctx.config.lane_total_deadline) {
+            return stop_lane_budget(&ctx, &run_id, idx).await;
+        }
         attempts += 1;
         let res =
             run_implementer_phase(ctx.clone(), run_id.clone(), idx, &harness, reserved.take())
@@ -662,6 +707,9 @@ async fn run_lane(
     loop {
         let mut val_retries = 0;
         let val_out = loop {
+            if lane_budget_exhausted(lane_started_ms, ctx.config.lane_total_deadline) {
+                return stop_lane_budget(&ctx, &run_id, idx).await;
+            }
             let res = run_validator_phase(
                 &ctx,
                 &run_id,
@@ -773,6 +821,9 @@ async fn run_lane(
         }
         previous_report = Some(report.clone());
         revisions += 1;
+        if lane_budget_exhausted(lane_started_ms, ctx.config.lane_total_deadline) {
+            return stop_lane_budget(&ctx, &run_id, idx).await;
+        }
         match run_revision_pass(
             &ctx,
             &run_id,
@@ -2293,6 +2344,23 @@ mod tests {
     #![allow(clippy::unwrap_used)] // test code: panics on failure are the assertion mechanism
 
     use super::*;
+
+    /// Track A: the budget check is a pure wall-clock comparison — exhausted
+    /// at/after the budget, not before it.
+    #[test]
+    fn lane_budget_exhausted_is_pure_wall_clock_comparison() {
+        let now = store::now_ms();
+        assert!(!lane_budget_exhausted(now, Duration::from_secs(20 * 60)));
+        assert!(lane_budget_exhausted(now, Duration::ZERO));
+        assert!(lane_budget_exhausted(
+            now - 21 * 60 * 1000,
+            Duration::from_secs(20 * 60)
+        ));
+        assert!(!lane_budget_exhausted(
+            now - 19 * 60 * 1000,
+            Duration::from_secs(20 * 60)
+        ));
+    }
 
     #[test]
     fn tail_4k_cuts_on_char_boundary() {
