@@ -1,0 +1,70 @@
+# Single-replica Deployment — REQUIRED: SQLite lives on the /data volume and
+# two replicas would corrupt the DB. Runtime image is the same one fly.toml
+# ships (multi-stage Dockerfile: squadron binary + sprite CLI + tokei +
+# Chromium/fonts + dashboard static assets). Replace the placeholder below
+# with your registry path after `docker build`/`docker push`.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: squadron
+  labels:
+    app: squadron
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate # never overlap two processes on the same SQLite volume
+  selector:
+    matchLabels:
+      app: squadron
+  template:
+    metadata:
+      labels:
+        app: squadron
+    spec:
+      containers:
+        - name: squadron
+          # Placeholder — replace OWNER/org with the registry you pushed to.
+          image: ghcr.io/OWNER/squadron:latest
+          ports:
+            - containerPort: 3000
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          env:
+            # AUTH IS PROVIDED AT BOOT: the image's CMD runs `sprite auth
+            # setup --token "$SPRITE_TOKEN"` + a `sprite list` health check,
+            # so this token must exist before the pod starts.
+            - name: SPRITE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: squadron-secrets
+                  key: SPRITE_TOKEN
+            # Add further secrets here the same way (e.g. OPENCODE_KEY) —
+            # never inline values.
+            # - name: OPENCODE_KEY
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: squadron-secrets
+            #       key: OPENCODE_KEY
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 3000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 3000
+            initialDelaySeconds: 15
+            periodSeconds: 30
+          resources:
+            requests:
+              memory: 1Gi
+              cpu: "500m"
+            limits:
+              memory: 4Gi # 2GB on fly.toml; headroom for serial Chromium renders
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: squadron-data

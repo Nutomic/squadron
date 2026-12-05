@@ -101,3 +101,12 @@ Lane sprites are provisioned at runtime through the `sprite` CLI (the
 `SPRITE_TOKEN` secret authenticates the boot step); nothing else needs to be
 manually created.
 
+### Kubernetes
+
+If you'd rather not use Fly, plain manifests in `deploy/k8s/` run the same
+Dockerfile image on any cluster: a single-replica Deployment (SQLite requires
+it), a 10Gi RWO PVC at `/data`, and a Service for port 3000. `SPRITE_TOKEN` is
+injected from a Secret — create it with `kubectl create secret generic
+squadron-secrets --from-literal=SPRITE_TOKEN=...`, then `kubectl apply -f
+deploy/k8s/`. See `deploy/k8s/README.md` for the full steps and caveats.
+
