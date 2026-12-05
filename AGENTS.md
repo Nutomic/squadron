@@ -10,8 +10,10 @@ Squadron: a Rust control plane that runs N parallel AI implementer/validator age
 
 Agent workers on Fly.io Sprites (see `scripts/sprite-swarm/`) run opencode
 with model `swarm/glm-5.3-flash` via the sprites.dev gateway — set in each
-sprite's `opencode.json` (`"model": "swarm/glm-5.3-flash"`). This is the
-mandatory worker model for all sprite-based agent sessions in this repo.
+sprite's `opencode.json` (`"model": "swarm/glm-5.3-flash"`), and launched
+with **thinking: low** (`opencode run --variant low`, as `supervise.sh`
+already does). These are the mandatory worker settings for all
+sprite-based agent sessions in this repo.
 
 ## Build & test (fast machine required)
 
