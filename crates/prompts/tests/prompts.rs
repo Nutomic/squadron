@@ -47,9 +47,9 @@ fn preamble_is_shared_and_role_is_substituted() {
 fn validator_and_judge_prompts_forbid_the_marker_token() {
     let validator = validator_prompt(
         "summary text",
-        "https://lane.sprites.app",
+        "http://127.0.0.1:8081",
         "/workdir",
-        "<data label=\"http-probe\">\nGET https://lane.sprites.app -> HTTP 200\n</data>\n",
+        "<data label=\"http-probe\">\nGET http://127.0.0.1:8081 -> HTTP 200\n</data>\n",
     );
     assert!(
         validator
@@ -164,8 +164,30 @@ fn role_prompts_include_schema_and_untrusted_data_rule() {
         &prompts::planning_first_rule("session minute 6"),
     );
     assert!(implementer.system.contains("\"run_command\""));
-    assert!(implementer.user.contains("port 8080"));
     assert!(implementer.user.contains("angle-0"));
+    // Local lab: the lane serves the site on loopback only — no deployment,
+    // no public URL, no all-interfaces bind.
+    assert!(
+        implementer.user.contains("127.0.0.1"),
+        "loopback bind required: {}",
+        implementer.user
+    );
+    assert!(
+        implementer.user.contains("--bind 127.0.0.1"),
+        "explicit --bind flag required: {}",
+        implementer.user
+    );
+    assert!(
+        implementer.user.contains("NEVER bind 0.0.0.0"),
+        "the all-interfaces bind must be explicitly forbidden: {}",
+        implementer.user
+    );
+    // The PORT env is the port hint; the harness discovers the port otherwise.
+    assert!(
+        implementer.user.contains("PORT environment variable"),
+        "PORT env rule missing: {}",
+        implementer.user
+    );
     // Failure round: the site must be served detached (nohup) and verified by
     // the agent itself before done:true, so it survives the session end.
     assert!(
@@ -175,59 +197,43 @@ fn role_prompts_include_schema_and_untrusted_data_rule() {
     );
     assert!(implementer.user.contains("server.log"));
     assert!(implementer.user.contains("http_code"));
-    assert!(implementer.user.contains("127.0.0.1:8080"));
-    // Review F5: the loopback-bind failure round — the public HTTPS URL
-    // routes port 8080 from OUTSIDE the sprite, so the implementer prompt
-    // must require an all-interfaces bind explicitly.
-    assert!(
-        implementer.user.contains("0.0.0.0"),
-        "implementer prompt must require the 0.0.0.0 bind: {}",
-        implementer.user
-    );
-    assert!(
-        implementer.user.contains("--host 0.0.0.0"),
-        "explicit --host flag required: {}",
-        implementer.user
-    );
-    assert!(
-        implementer.user.contains("NEVER bind to 127.0.0.1"),
-        "the loopback bind must be explicitly forbidden: {}",
-        implementer.user
-    );
-    // Review F8: the vite-host-blocking failure round — the agent verified
-    // 127.0.0.1 while the public URL 403'd (vite blocks non-local Host
-    // headers), so the prompt must require self-verifying the PUBLIC URL and
-    // give the host-allow-listing / static-serving fixes.
-    assert!(
-        implementer.user.contains("sprites.app"),
-        "public-URL self-verification requirement missing: {}",
-        implementer.user
-    );
-    assert!(
-        implementer.user.contains("allowedHosts"),
-        "host allow-listing guidance missing: {}",
-        implementer.user
-    );
     assert!(
         implementer.user.contains("python3 -m http.server 8080"),
-        "static-serving fallback missing: {}",
+        "static-serving example missing: {}",
         implementer.user
     );
+    // The public-URL machinery is gone in the local lab.
     assert!(
-        implementer.user.contains("Host headers"),
-        "host-blocking cause missing: {}",
+        !implementer.user.contains("public URL must") && !implementer.user.contains("sprites.app"),
+        "no public-URL requirement may survive: {}",
         implementer.user
     );
 
     let validator = validator_prompt(
         "summary text",
-        "https://lane.sprites.app",
+        "http://127.0.0.1:8081",
         "/workdir",
-        "<data label=\"http-probe\">\nGET https://lane.sprites.app -> HTTP 200\n</data>\n",
+        "<data label=\"http-probe\">\nGET http://127.0.0.1:8081 -> HTTP 200\n</data>\n",
     );
     assert!(validator.system.contains("\"quality_score\""));
-    assert!(validator.user.contains("https://lane.sprites.app"));
+    assert!(validator.user.contains("http://127.0.0.1:8081"));
     assert!(validator.user.contains("/workdir"));
+    // Local lab framing: the site URL is a loopback dev server on this
+    // machine, never public.
+    assert!(
+        validator
+            .user
+            .contains("loopback dev server (127.0.0.1:<lane port>) on this machine"),
+        "local-site framing missing: {}",
+        validator.user
+    );
+    assert!(
+        validator
+            .user
+            .contains("it is never public, and there is no public URL to check"),
+        "no-public-URL rule missing: {}",
+        validator.user
+    );
     // F9: the orchestrator-gathered evidence travels as DATA in the prompt.
     assert!(
         validator.user.contains("<data label=\"http-probe\">"),
@@ -982,21 +988,26 @@ fn implementer_prompts_carry_the_planning_first_rule() {
 
 /// Wave B: the decomposition case prompt reuses the shared implementer
 /// constraints and schema so even a thin case prompt (or the raw-brief
-/// fallback lane) cannot drop the port 8080 / public-URL requirements.
+/// fallback lane) cannot drop the loopback-serving requirements.
 #[test]
 fn implementer_case_prompt_carries_the_standard_constraints() {
     let prompt = prompts::implementer_case_prompt(
-        "Build a green arcade landing page. Serve on port 8080. Deadline: 1 hour.",
+        "Build a green arcade landing page. Serve locally. Deadline: 1 hour.",
         &prompts::planning_first_rule("session minute 6"),
     );
     assert!(prompt.user.contains("green arcade landing page"));
-    for needle in ["0.0.0.0", "port 8080", "PUBLIC URL", "\"run_command\""] {
+    for needle in ["127.0.0.1", "PORT environment variable", "\"run_command\""] {
         assert!(
             prompt.system.contains(needle),
             "case prompt system must carry {needle}: {}",
             prompt.system
         );
     }
+    assert!(
+        !prompt.system.contains("--host 0.0.0.0") && !prompt.system.contains("PUBLIC URL"),
+        "local lab: no all-interfaces/public-URL rules may survive: {}",
+        prompt.system
+    );
     assert!(
         prompt
             .system
@@ -1019,8 +1030,9 @@ fn impl_prompt_with_constraints_appends_the_standard_line() {
     );
     for needle in [
         "work self-contained in one directory",
-        "port 8080 bound to 0.0.0.0",
-        "PUBLIC URL answers HTTP 200",
+        "serve the site locally bound to 127.0.0.1",
+        "PORT environment variable",
+        "http://127.0.0.1:<port> answers HTTP 200",
         "no external CDNs or network services",
         "finish within a 1 hour deadline",
     ] {
@@ -1075,7 +1087,7 @@ fn case_lane_prompt_composes_case_text_with_constraints() {
     );
     assert!(prompt.user.contains(case_text));
     assert!(prompt.user.contains("1 hour deadline"));
-    assert!(prompt.system.contains("0.0.0.0"));
+    assert!(prompt.system.contains("127.0.0.1"));
 }
 
 /// Wave B: the decomposition gate accepts well-formed cases and rejects the
@@ -1135,9 +1147,9 @@ fn decompose_output_injection_markers_are_surfaced() {
 }
 
 /// F30: implementers must serve ONLY the site's built output directory —
-/// never the workdir root. Both prompt paths (variant and decomposition
-/// case) carry the requirement, the forbidden files (agent config, logs,
-/// plans), and the detached run_command convention (`cd <serve-dir> && ...`).
+/// never the lane folder root. Both prompt paths (variant and decomposition
+/// case) carry the requirement, the agent files that live in the folder root,
+/// and the detached run_command convention (`cd <serve-dir> && ...`).
 #[test]
 fn implementer_prompts_require_serving_the_site_dir_only() {
     let prompt = implementer_prompt(
@@ -1146,14 +1158,10 @@ fn implementer_prompts_require_serving_the_site_dir_only() {
     );
     for needle in [
         "SERVE-DIR REQUIREMENT: serve ONLY the site's built output directory",
-        "NEVER serve the workdir root",
-        "opencode.json",
+        "NEVER serve the lane folder root",
         "server.log",
         "plan.md",
-        "probes `/opencode.json` and `/server.log` on your public URL",
-        "any HTTP 200 there is an automatic fail",
-        "cd dist && python3 -m http.server 8080 --bind 0.0.0.0",
-        "run_command field must be exactly that serving command",
+        "cd dist && python3 -m http.server 8080 --bind 127.0.0.1",
     ] {
         assert!(
             prompt.user.contains(needle),
@@ -1168,8 +1176,8 @@ fn implementer_prompts_require_serving_the_site_dir_only() {
     );
     for needle in [
         "SERVE-DIR REQUIREMENT: serve ONLY the site's built output directory",
-        "NEVER serve the workdir root",
-        "cd dist && python3 -m http.server 8080 --bind 0.0.0.0",
+        "NEVER serve the lane folder root",
+        "cd dist && python3 -m http.server 8080 --bind 127.0.0.1",
     ] {
         assert!(
             case.system.contains(needle),
@@ -1187,11 +1195,9 @@ fn case_constraints_line_forbids_the_workdir_root_serve() {
     let line = prompts::CASE_CONSTRAINTS_LINE;
     for needle in [
         "serve ONLY the site's built output directory",
-        "never the workdir root",
-        "opencode.json",
-        "server.log",
-        "plan.md",
-        "agent config",
+        "never the workdir root, which holds agent files",
+        "bound to 127.0.0.1",
+        "PORT environment variable",
     ] {
         assert!(
             line.contains(needle),
@@ -1203,17 +1209,17 @@ fn case_constraints_line_forbids_the_workdir_root_serve() {
     assert!(with.contains("serve ONLY the site's built output directory"));
 }
 
-/// F30: the validator prompt carries the security-probe rule — the evidence's
-/// <security-probe> block GETs /opencode.json and /server.log on the public
-/// URL, and any 200 there is a hard fail (security disclosure) reported in
-/// the security array.
+/// Local lab: the public-URL/SSRF/security-probe machinery is gone. The
+/// validator prompt must NOT carry the old <security-probe> rule, and the
+/// calibration rule is carried over VERBATIM ("cannot verify from evidence"
+/// is NOT a fail).
 #[test]
-fn validator_prompt_carries_the_security_probe_rule() {
+fn validator_prompt_drops_public_url_rules_and_keeps_calibration() {
     let validator = validator_prompt(
         "summary text",
-        "https://lane.sprites.app",
+        "http://127.0.0.1:8081",
         "/workdir",
-        "<data label=\"security-probe\">\nGET https://lane.sprites.app/opencode.json -> HTTP 200\n</data>\n",
+        "<data label=\"http-probe\">\nGET http://127.0.0.1:8081 -> HTTP 200\n</data>\n",
     );
     for needle in [
         "SECURITY-PROBE RULE",
@@ -1222,14 +1228,38 @@ fn validator_prompt_carries_the_security_probe_rule() {
         "/server.log",
         "HTTP 200 for EITHER path is a hard fail",
         "security array MUST name every exposed path",
-        "Any non-200 (403/404/other) means the path is not exposed and is NOT a finding",
+        "sprites.app",
+        "PUBLIC-URL CHECK",
+        "PUBLIC URL",
+        "0.0.0.0",
     ] {
         assert!(
-            validator.user.contains(needle),
-            "validator prompt must carry the security-probe rule ({needle}): {}",
+            !validator.user.contains(needle),
+            "public-URL/SSRF rule must be gone ({needle}): {}",
             validator.user
         );
     }
+    // Calibration carried over verbatim.
+    for needle in [
+        "verdict fail is for CONCRETE evidence of breakage",
+        "claims you cannot verify from evidence are reported as unverified",
+        "do NOT by themselves flip the verdict to fail",
+        "a fail requires affirmative evidence of a problem",
+    ] {
+        assert!(
+            validator.user.contains(needle),
+            "calibration sentence missing ({needle}): {}",
+            validator.user
+        );
+    }
+    // The local site is the only probe target; evidence-based findings.
+    assert!(
+        validator
+            .user
+            .contains("EVIDENCE RULE: base findings only on the provided evidence"),
+        "evidence rule missing: {}",
+        validator.user
+    );
 }
 
 #[test]
@@ -1263,7 +1293,7 @@ fn revision_role_reuses_the_done_json_gate() {
     let done = json!({
         "summary": "Fixed the dead link",
         "files": 2,
-        "run_command": "cd dist && python3 -m http.server 8080 --bind 0.0.0.0",
+        "run_command": "cd dist && python3 -m http.server 8080 --bind 127.0.0.1",
         "done": true,
         "blockers": []
     })
@@ -1328,7 +1358,7 @@ fn retry_prompt_packages_the_failure_context_as_data() {
     // a fresh implementer run keeps the schema gate + site constraints
     assert!(prompt.system.contains("Role: implementer"));
     assert!(prompt.system.contains("\"run_command\""));
-    assert!(prompt.system.contains("0.0.0.0"));
+    assert!(prompt.system.contains("127.0.0.1"));
     // each data block appears exactly once (no instruction doubling)
     for label in ["failure-error", "lane-events-tail", "validator-bugs"] {
         let needle = format!("<data label=\"{label}\">");
