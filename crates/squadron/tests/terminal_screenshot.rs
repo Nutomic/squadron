@@ -256,8 +256,8 @@ async fn non_terminal_run_does_not_requeue_a_failed_screenshot() {
 /// bundle labels a failed screenshot "failed" (never the pending fallback).
 #[tokio::test(flavor = "multi_thread")]
 async fn gallery_snapshot_and_lane_detail_agree_on_the_screenshot_state() {
-    let (probe, _probes) = counting_probe();
-    let (app, store, _queue, _dir) = terminal_app(probe).await;
+    let (probe, probes) = counting_probe();
+    let (app, store, queue, _dir) = terminal_app(probe).await;
     let run_id = seed_terminal_run(&store, "judged", "failed").await;
 
     // Detail page: the raw state, verbatim.
@@ -278,6 +278,29 @@ async fn gallery_snapshot_and_lane_detail_agree_on_the_screenshot_state() {
         html.contains("Screenshot</dt><dd class=\"mono-num text-right\">failed</dd>"),
         "lane detail must show the raw screenshot state: {html}"
     );
+
+    // The detail view itself re-adopts a bounded re-render (terminal run,
+    // failed screenshot), so the store state is transiently queued/rendering
+    // while that render is in flight. The snapshot below must agree with the
+    // SETTLED terminal state, not catch the live mid-render value — wait for
+    // the re-adopted attempt to settle back to `failed` (no Chromium here).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if queue.pending_state(&run_id, 0).await.as_deref() == Some("failed") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the re-adopted render never reached the capture gate and settled"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        probes.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "the re-adopted render must have run through the capture gate"
+    );
+    let lane = store.get_lane(&run_id, 0).await.unwrap().unwrap();
+    assert_eq!(lane.screenshot_state.as_deref(), Some("failed"));
 
     // Gallery card data: the snapshot carries the same state.
     let res = app

@@ -245,14 +245,43 @@ fn env_setup(dir: &std::path::Path) {
 
 async fn assert_rung(store: &Store, run: &store::Run, label: &str) {
     let expected = format!("judge_rung: {label}");
-    for lane in store.list_lanes(&run.id).await.unwrap() {
-        let events = store.list_lane_events(&run.id, lane.idx).await.unwrap();
+    // persist_judge_verdict marks the run terminal (finish_run) BEFORE it
+    // appends the per-lane audit events, so `wait_run` can return between the
+    // two writes — poll until every lane carries the rung event instead of
+    // reading the event log once.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs());
+    loop {
+        let mut missing: Vec<i64> = Vec::new();
+        for lane in store.list_lanes(&run.id).await.unwrap() {
+            let events = store
+                .list_lane_events(&run.id, lane.idx)
+                .await
+                .unwrap_or_default();
+            if !events.iter().any(|e| e.payload == expected) {
+                missing.push(lane.idx);
+            }
+        }
+        if missing.is_empty() {
+            break;
+        }
+        let mut debug: Vec<(i64, Vec<String>)> = Vec::new();
+        for l in store.list_lanes(&run.id).await.unwrap() {
+            debug.push((
+                l.idx,
+                store
+                    .list_lane_events(&run.id, l.idx)
+                    .await
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|e| e.payload.clone())
+                    .collect(),
+            ));
+        }
         assert!(
-            events.iter().any(|e| e.payload == expected),
-            "lane {} missing {expected}: {:?}",
-            lane.idx,
-            events.iter().map(|e| &e.payload).collect::<Vec<_>>()
+            tokio::time::Instant::now() < deadline,
+            "lanes {missing:?} missing {expected}: {debug:?}"
         );
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
