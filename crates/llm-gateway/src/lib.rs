@@ -14,6 +14,8 @@ pub use models::{
 };
 pub use sprites_gateway::{gateway_endpoint, SpriteRecipe, GATEWAY_CONNECTOR_ID, SESSION_HEADER};
 pub use types::{
-    parse_allowance, ChatMessage, ChatRequest, ChatResponse, Choice, ContentPart, ImageUrl,
-    MessageContent, OpenCodeUsage, Usage, DEFAULT_REASONING_EFFORT, USER_AGENT,
+    parse_allowance, ChatMessage, ChatRequest, ChatResponse, Choice, ContentPart, FunctionKind,
+    FunctionSpec, ImageUrl, MessageContent, OpenCodeUsage, ToolCall, ToolChoice,
+    ToolChoiceFunction, ToolChoiceFunctionName, ToolChoiceMode, ToolDefinition, ToolFunction,
+    Usage, DEFAULT_REASONING_EFFORT, USER_AGENT,
 };

@@ -352,13 +352,13 @@ fn allowance_parsing_handles_shapes() {
 
 #[test]
 fn image_parts_serialize_for_judge() {
-    let request = ChatRequest::new(JUDGE_MODEL).message(ChatMessage {
-        role: "user".into(),
-        content: MessageContent::Parts(vec![
+    let request = ChatRequest::new(JUDGE_MODEL).message(ChatMessage::new(
+        "user",
+        MessageContent::Parts(vec![
             ContentPart::text("rank these"),
             ContentPart::image("data:image/png;base64,AAAA"),
         ]),
-    });
+    ));
     let value = serde_json::to_value(&request).unwrap();
     assert_eq!(
         value["messages"][0]["content"][1]["type"],
