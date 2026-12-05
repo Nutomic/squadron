@@ -391,6 +391,35 @@ async fn judge_verdicts_roundtrip_and_agreement_math() {
         .is_err());
 }
 
+/// F39: the batched judge-verdicts read maps every run id to its own per-rep
+/// verdicts JSON in ONE query (the /runs table's N+1 replacement). Runs with
+/// no persisted verdicts map to the column default '[]'.
+#[tokio::test]
+async fn judge_verdicts_batch_maps_every_run() {
+    let store = Store::connect_in_memory().await.unwrap();
+    store.migrate().await.unwrap();
+    let run_a = store.create_run("brief a", 2, 100).await.unwrap();
+    let run_b = store.create_run("brief b", 2, 150).await.unwrap();
+    store
+        .set_run_judge_verdicts(&run_a.id, r#"[{"winner":0,"rung":"glm-5.3-flash+images"}]"#)
+        .await
+        .unwrap();
+    store
+        .set_run_judge_verdicts(&run_b.id, "[1, 1]")
+        .await
+        .unwrap();
+
+    let map = store.judge_verdicts_by_run().await.unwrap();
+    assert_eq!(map.len(), 2, "one entry per run, one query total");
+    assert_eq!(
+        map.get(&run_a.id).map(String::as_str),
+        Some(r#"[{"winner":0,"rung":"glm-5.3-flash+images"}]"#),
+        "per-run verdicts stay mapped to their own run"
+    );
+    assert_eq!(map.get(&run_b.id).map(String::as_str), Some("[1, 1]"));
+    assert!(!map.contains_key("missing-run"));
+}
+
 /// Track C: validator calibration aggregates judged runs' lanes by
 /// validator model — findings (non-empty bugs/security in the persisted
 /// report; legacy shapes tolerated; fail verdict as fallback) cross-tabbed

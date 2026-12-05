@@ -281,6 +281,27 @@ impl Store {
         Ok(row.map(|row| row.judge_verdicts_json))
     }
 
+    /// Track C / F39: batched read of the per-rep judge verdicts for ALL runs
+    /// in ONE query — the /runs table (and its 5s poll) used to issue one
+    /// get_run_judge_verdicts per row (N+1). Runtime (macro-free) query on
+    /// purpose (see `set_run_n_lanes`).
+    pub async fn judge_verdicts_by_run(
+        &self,
+    ) -> Result<std::collections::HashMap<String, String>, StoreError> {
+        use sqlx::Row;
+        let rows = sqlx::query("SELECT id, judge_verdicts_json FROM runs")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let id: Option<String> = row.try_get("id").ok().flatten();
+                let json: Option<String> = row.try_get("judge_verdicts_json").ok().flatten();
+                id.map(|id| (id, json.unwrap_or_else(|| "[]".to_owned())))
+            })
+            .collect())
+    }
+
     pub async fn insert_lane(
         &self,
         run_id: &str,
