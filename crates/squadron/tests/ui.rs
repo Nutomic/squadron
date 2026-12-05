@@ -1492,8 +1492,8 @@ async fn sse_stream_ends_when_hub_reports_terminal_status() {
     );
 }
 
-/// Track C: the run gallery page shows the judge agreement chip, and the
-/// runs table carries a per-run agreement line.
+/// Track C: the run gallery page shows the judge agreement chip with the
+/// operative rung, and the runs table carries a per-run agreement line.
 #[tokio::test]
 async fn agreement_renders_on_gallery_and_runs_table() {
     let (app, store) = app().await;
@@ -1503,7 +1503,14 @@ async fn agreement_renders_on_gallery_and_runs_table() {
         .await
         .unwrap();
     store
-        .set_run_judge_verdicts(&run.id, "[0, 0, 1]")
+        .set_run_judge_verdicts(
+            &run.id,
+            r#"[
+            {"winner":0,"rung":"glm-5.3-flash+images"},
+            {"winner":1,"rung":"glm-5.3-flash+images"},
+            {"winner":1,"rung":"glm-5.3-flash+images"}
+        ]"#,
+        )
         .await
         .unwrap();
 
@@ -1520,8 +1527,8 @@ async fn agreement_renders_on_gallery_and_runs_table() {
     assert_eq!(gallery.status(), StatusCode::OK);
     let html = body_string(gallery.into_body()).await;
     assert!(
-        html.contains("judge agreement 2/3"),
-        "gallery must render the agreement chip: {html}"
+        html.contains("judge agreement 1/3 (glm-5.3-flash+images)"),
+        "gallery must render the agreement chip with the rung: {html}"
     );
 
     let runs = app
@@ -1531,7 +1538,7 @@ async fn agreement_renders_on_gallery_and_runs_table() {
         .unwrap();
     let html = body_string(runs.into_body()).await;
     assert!(
-        html.contains("Judge agreement") && html.contains("2/3"),
+        html.contains("Judge agreement") && html.contains("1/3"),
         "runs table must carry the per-run agreement line: {html}"
     );
 }

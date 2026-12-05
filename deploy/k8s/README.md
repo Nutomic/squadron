@@ -8,9 +8,12 @@ a single-replica deployment backed by a ReadWriteOnce volume.
 1. **Build and push the image** (same Dockerfile as Fly):
 
    ```sh
-   docker build -t ghcr.io/OWNER/squadron:latest .
-   docker push ghcr.io/OWNER/squadron:latest
+   docker build -t ghcr.io/OWNER/squadron:v1 .
+   docker push ghcr.io/OWNER/squadron:v1
    ```
+
+   Pin an immutable tag (`:v1`, not `:latest`) so the deployment is
+   reproducible from the manifest alone; bump the tag for each release.
 
    Then replace the `image:` placeholder in `deployment.yaml`.
 

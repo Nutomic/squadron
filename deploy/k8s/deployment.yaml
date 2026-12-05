@@ -21,10 +21,15 @@ spec:
       labels:
         app: squadron
     spec:
+      # The pod needs no Kubernetes API access; the sprite CLI talks to the
+      # Sprite platform, not the cluster.
+      automountServiceAccountToken: false
       containers:
         - name: squadron
-          # Placeholder — replace OWNER/org with the registry you pushed to.
-          image: ghcr.io/OWNER/squadron:latest
+          # Placeholder — replace OWNER/org with the registry you pushed to,
+          # and pin an immutable tag (never :latest): the deployment must be
+          # reproducible from the manifest alone.
+          image: ghcr.io/OWNER/squadron:v1
           ports:
             - containerPort: 3000
           volumeMounts:
@@ -64,6 +69,7 @@ spec:
               cpu: "500m"
             limits:
               memory: 4Gi # 2GB on fly.toml; headroom for serial Chromium renders
+              cpu: "2" # bound the serial Chromium renders + LLM polling bursts
       volumes:
         - name: data
           persistentVolumeClaim:

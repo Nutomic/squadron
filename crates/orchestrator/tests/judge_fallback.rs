@@ -300,14 +300,43 @@ fn env_setup(dir: &std::path::Path) {
 
 async fn assert_rung(store: &Store, run: &store::Run, label: &str) {
     let expected = format!("judge_rung: {label}");
-    for lane in store.list_lanes(&run.id).await.unwrap() {
-        let events = store.list_lane_events(&run.id, lane.idx).await.unwrap();
+    // persist_judge_verdict marks the run terminal (finish_run) BEFORE it
+    // appends the per-lane audit events, so `wait_run` can return between the
+    // two writes — poll until every lane carries the rung event instead of
+    // reading the event log once.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs());
+    loop {
+        let mut missing: Vec<i64> = Vec::new();
+        for lane in store.list_lanes(&run.id).await.unwrap() {
+            let events = store
+                .list_lane_events(&run.id, lane.idx)
+                .await
+                .unwrap_or_default();
+            if !events.iter().any(|e| e.payload == expected) {
+                missing.push(lane.idx);
+            }
+        }
+        if missing.is_empty() {
+            break;
+        }
+        let mut debug: Vec<(i64, Vec<String>)> = Vec::new();
+        for l in store.list_lanes(&run.id).await.unwrap() {
+            debug.push((
+                l.idx,
+                store
+                    .list_lane_events(&run.id, l.idx)
+                    .await
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|e| e.payload.clone())
+                    .collect(),
+            ));
+        }
         assert!(
-            events.iter().any(|e| e.payload == expected),
-            "lane {} missing {expected}: {:?}",
-            lane.idx,
-            events.iter().map(|e| &e.payload).collect::<Vec<_>>()
+            tokio::time::Instant::now() < deadline,
+            "lanes {missing:?} missing {expected}: {debug:?}"
         );
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -356,7 +385,13 @@ async fn primary_judge_400_uses_deepseek_text_only() {
         .await
         .unwrap()
         .unwrap_or_default();
-    assert_eq!(store::parse_judge_verdicts(&verdicts), vec![Some(0)]);
+    assert_eq!(
+        store::parse_judge_verdicts(&verdicts),
+        vec![store::JudgeRepRecord {
+            winner: Some(0),
+            rung: Some("deepseek-v4.1-flash text-only".to_owned())
+        }]
+    );
     assert_rung(&store, &final_run, "deepseek-v4.1-flash text-only").await;
     assert_no_run_failed(&store, &final_run).await;
 }
@@ -457,7 +492,7 @@ async fn all_judge_rungs_failing_still_yields_partial_with_fallback_winner() {
         .unwrap_or_default();
     assert_eq!(
         store::parse_judge_verdicts(&verdicts),
-        Vec::<Option<i64>>::new()
+        Vec::<store::JudgeRepRecord>::new()
     );
     assert_eq!(store::judge_agreement_label(&verdicts, Some(0)), "");
     assert_rung(&store, &final_run, "deterministic_fallback").await;

@@ -260,8 +260,9 @@ async fn set_run_n_lanes_updates_the_run_row() {
 }
 
 /// Track C: the per-rep judge verdicts JSON round-trips, and the agreement
-/// math counts reps agreeing with the operative winner over VALID reps
-/// (null winners allowed; empty/no data yields no rate — never fabricated).
+/// math counts reps on the OPERATIVE verdict's rung agreeing with the
+/// operative winner (legacy integer entries count everywhere; null winners
+/// allowed; empty/no data yields no rate — never fabricated).
 #[tokio::test]
 async fn judge_verdicts_roundtrip_and_agreement_math() {
     let store = Store::connect_in_memory().await.unwrap();
@@ -287,22 +288,99 @@ async fn judge_verdicts_roundtrip_and_agreement_math() {
             .as_deref(),
         Some("[0, 0, 1]")
     );
+    // Legacy integer entries: rung unknown, every rep counts.
     let verdicts = store::parse_judge_verdicts("[0, 0, 1]");
-    assert_eq!(verdicts, vec![Some(0), Some(0), Some(1)]);
+    assert_eq!(
+        verdicts,
+        vec![
+            store::JudgeRepRecord {
+                winner: Some(0),
+                rung: None
+            },
+            store::JudgeRepRecord {
+                winner: Some(0),
+                rung: None
+            },
+            store::JudgeRepRecord {
+                winner: Some(1),
+                rung: None
+            }
+        ]
+    );
     assert_eq!(store::judge_agreement(&verdicts, Some(0)), Some(2.0 / 3.0));
     assert_eq!(store::judge_agreement(&verdicts, Some(1)), Some(1.0 / 3.0));
     assert_eq!(
         store::judge_agreement_label("[0, 0, 1]", Some(0)),
         "2/3".to_owned()
     );
-    // Null winners are legal entries and count as "agreeing" only with a
-    // null operative winner.
+
+    // Current shape: {winner, rung} objects. Only reps on the operative
+    // (FIRST gated rep's) rung count — a text-only retry disagrees with a
+    // different judge, not with the operative one.
+    let mixed = r#"[
+        {"winner":0,"rung":"glm-5.3-flash+images"},
+        {"winner":1,"rung":"deepseek-v4.1-flash text-only"},
+        {"winner":1,"rung":"deepseek-v4.1-flash text-only"}
+    ]"#;
+    let parsed = store::parse_judge_verdicts(mixed);
+    assert_eq!(
+        parsed,
+        vec![
+            store::JudgeRepRecord {
+                winner: Some(0),
+                rung: Some("glm-5.3-flash+images".to_owned())
+            },
+            store::JudgeRepRecord {
+                winner: Some(1),
+                rung: Some("deepseek-v4.1-flash text-only".to_owned())
+            },
+            store::JudgeRepRecord {
+                winner: Some(1),
+                rung: Some("deepseek-v4.1-flash text-only".to_owned())
+            }
+        ]
+    );
+    assert_eq!(
+        store::judge_agreement(&parsed, Some(0)),
+        Some(1.0),
+        "only the operative rung's rep counts"
+    );
+    assert_eq!(
+        store::judge_agreement(&parsed, Some(1)),
+        Some(0.0),
+        "the operative rung's rep disagrees with lane 1"
+    );
+    assert_eq!(
+        store::judge_agreement_parts(mixed, Some(0)),
+        ("1/1".to_owned(), Some("glm-5.3-flash+images".to_owned())),
+        "label carries the operative rung for the gallery line"
+    );
+
+    // Null winners are legal entries, but a run WITHOUT an operative winner
+    // has nothing to agree on: no rate, no label (never fabricated "n/n").
     let with_null = store::parse_judge_verdicts("[null, 0]");
-    assert_eq!(with_null, vec![None, Some(0)]);
+    assert_eq!(
+        with_null,
+        vec![
+            store::JudgeRepRecord {
+                winner: None,
+                rung: None
+            },
+            store::JudgeRepRecord {
+                winner: Some(0),
+                rung: None
+            }
+        ]
+    );
     assert_eq!(store::judge_agreement(&with_null, Some(0)), Some(0.5));
+    assert!(
+        store::judge_agreement(&with_null, None).is_none(),
+        "no operative winner: no agreement to report"
+    );
     assert_eq!(
         store::judge_agreement_label("[null, null]", None),
-        "2/2".to_owned()
+        String::new(),
+        "null winner + null reps renders as missing data"
     );
     // Unparsable content degrades to no data.
     assert!(store::parse_judge_verdicts("not json").is_empty());
@@ -316,6 +394,35 @@ async fn judge_verdicts_roundtrip_and_agreement_math() {
         .set_run_judge_verdicts("missing-run", "[]")
         .await
         .is_err());
+}
+
+/// F39: the batched judge-verdicts read maps every run id to its own per-rep
+/// verdicts JSON in ONE query (the /runs table's N+1 replacement). Runs with
+/// no persisted verdicts map to the column default '[]'.
+#[tokio::test]
+async fn judge_verdicts_batch_maps_every_run() {
+    let store = Store::connect_in_memory().await.unwrap();
+    store.migrate().await.unwrap();
+    let run_a = store.create_run("brief a", 2, 100).await.unwrap();
+    let run_b = store.create_run("brief b", 2, 150).await.unwrap();
+    store
+        .set_run_judge_verdicts(&run_a.id, r#"[{"winner":0,"rung":"glm-5.3-flash+images"}]"#)
+        .await
+        .unwrap();
+    store
+        .set_run_judge_verdicts(&run_b.id, "[1, 1]")
+        .await
+        .unwrap();
+
+    let map = store.judge_verdicts_by_run().await.unwrap();
+    assert_eq!(map.len(), 2, "one entry per run, one query total");
+    assert_eq!(
+        map.get(&run_a.id).map(String::as_str),
+        Some(r#"[{"winner":0,"rung":"glm-5.3-flash+images"}]"#),
+        "per-run verdicts stay mapped to their own run"
+    );
+    assert_eq!(map.get(&run_b.id).map(String::as_str), Some("[1, 1]"));
+    assert!(!map.contains_key("missing-run"));
 }
 
 /// Track C: validator calibration aggregates judged runs' lanes by
@@ -415,6 +522,64 @@ async fn validator_calibration_flags_losers_not_winners() {
     // legacy `{values: [...]}` bugs entry still counts as findings, flagged on
     // the won side.
     assert_eq!((glm.lanes, glm.won, glm.flagged_won), (1, 1, 1));
+}
+
+/// F40: calibration counts only TERMINAL judged runs (judged/partial/
+/// promoted), like the leaderboard — a legacy row that carries a winner but
+/// a non-terminal status is not a judged outcome.
+#[tokio::test]
+async fn validator_calibration_excludes_non_judged_status() {
+    let store = Store::connect_in_memory().await.unwrap();
+    store.migrate().await.unwrap();
+    // A run row with a winner_lane but status 'running' (legacy/crash state).
+    let run = store.create_run("brief", 1, 100).await.unwrap();
+    store.insert_lane(&run.id, 0, "{}").await.unwrap();
+    store
+        .start_validation(&run.id, 0, "deepseek-v4.1-flash", 1, 2)
+        .await
+        .unwrap();
+    store
+        .finish_validation(&run.id, 0, "pass", "summary", 80.0)
+        .await
+        .unwrap();
+    store
+        .finish_run(&run.id, "running", "Winner.", 0, Some(1.0), 200)
+        .await
+        .unwrap();
+
+    let calib = store.validator_calibration().await.unwrap();
+    assert!(
+        calib.is_empty(),
+        "a non-terminal run must not feed the calibration: {calib:?}"
+    );
+
+    // The same run judged: it counts.
+    store
+        .finish_run(&run.id, "judged", "Winner.", 0, Some(1.0), 300)
+        .await
+        .unwrap();
+    let calib = store.validator_calibration().await.unwrap();
+    assert_eq!(calib.len(), 1);
+    assert_eq!(calib[0].val_model, "deepseek-v4.1-flash");
+    assert_eq!(calib[0].lanes, 1);
+}
+
+/// F40: the index migration landed — the calibration/leaderboard hot-path
+/// indexes exist on the migrated schema.
+#[tokio::test]
+async fn judge_index_migration_creates_indexes() {
+    let store = Store::connect_in_memory().await.unwrap();
+    store.migrate().await.unwrap();
+    use sqlx::Row;
+    for index in ["idx_lanes_val_model", "idx_runs_status_winner"] {
+        let row = sqlx::query("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?")
+            .bind(index)
+            .fetch_optional(store.pool())
+            .await
+            .unwrap();
+        assert!(row.is_some(), "missing index {index}");
+        let _ = row.map(|r| r.try_get::<String, _>("name").unwrap());
+    }
 }
 
 /// Track D: the leaderboard groups judged runs by n_lanes with mean cost,
@@ -574,4 +739,49 @@ async fn leaderboard_groups_judged_runs_by_n_lanes() {
         groups[1].mean_agreement, None,
         "no verdicts persisted -> no agreement data"
     );
+}
+
+/// Track D: the win-rate spread denominator is the count of runs with a
+/// KNOWN winner model — runs whose winner lane lacks impl_model (legacy
+/// rows) don't shrink every share and fake a spread out of missing data.
+async fn seeded_judged_run(store: &Store, brief: &str, created: i64) -> store::Run {
+    let run = store.create_run(brief, 3, created).await.unwrap();
+    store.insert_lane(&run.id, 0, "{}").await.unwrap();
+    store
+        .finish_run(&run.id, "judged", "Winner.", 0, Some(1.0), created + 100)
+        .await
+        .unwrap();
+    run
+}
+
+#[tokio::test]
+async fn win_rate_spread_uses_known_winner_denominator() {
+    let store = Store::connect_in_memory().await.unwrap();
+    store.migrate().await.unwrap();
+
+    // Two glm winners, one deepseek winner, one winner with NO impl_model.
+    let a1 = seeded_judged_run(&store, "a1", 100).await;
+    store
+        .start_impl(&a1.id, 0, "sprite", "url", "glm-5.3-flash", 0, 0)
+        .await
+        .unwrap();
+    let a2 = seeded_judged_run(&store, "a2", 150).await;
+    store
+        .start_impl(&a2.id, 0, "sprite", "url", "glm-5.3-flash", 0, 0)
+        .await
+        .unwrap();
+    let a3 = seeded_judged_run(&store, "a3", 175).await;
+    store
+        .start_impl(&a3.id, 0, "sprite", "url", "deepseek-v4.1-flash", 0, 0)
+        .await
+        .unwrap();
+    // a4's winner lane exists but was never started (impl_model stays NULL).
+    let _a4 = seeded_judged_run(&store, "a4", 200).await;
+
+    let groups = store.leaderboard().await.unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].runs, 4, "the no-model run is still a judged run");
+    // Shares over KNOWN winners: glm 2/3, deepseek 1/3 -> spread 1/3
+    // (not 2/4 - 1/4 = 1/4, which shrinks every share and fakes 25%).
+    assert_eq!(groups[0].win_rate_spread, Some(1.0 / 3.0));
 }

@@ -460,15 +460,17 @@ async fn load_rows(store: &Store) -> Vec<RunRow> {
         Ok(mut runs) => {
             // The subtitle promises "newest first" — enforce it here.
             runs.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+            // F39: agreement data lives on the run row's per-rep verdicts
+            // JSON; one batched query replaces the per-line
+            // get_run_judge_verdicts read (N+1 on /runs and its 5s poll).
+            let verdicts_by_run = store.judge_verdicts_by_run().await.unwrap_or_default();
             let now_ms = Utc::now().timestamp_millis();
             let mut rows = Vec::with_capacity(runs.len());
             for r in runs {
-                // Track C: agreement data lives on the run row's per-rep
-                // verdicts JSON; judged runs read it back per line.
                 let judge_agreement = if r.winner_lane.is_some() {
-                    match store.get_run_judge_verdicts(&r.id).await {
-                        Ok(Some(json)) => store::judge_agreement_label(&json, r.winner_lane),
-                        _ => String::new(),
+                    match verdicts_by_run.get(&r.id) {
+                        Some(json) => store::judge_agreement_label(json, r.winner_lane),
+                        None => String::new(),
                     }
                 } else {
                     String::new()
@@ -633,8 +635,8 @@ pub struct GalleryTemplate {
     pub events_url: String,
     pub snapshot_url: String,
     pub status: String,
-    /// Track C: judge agreement label ("3/3") for judged runs; empty when the
-    /// run has no multi-rep verdict data.
+    /// Track C: judge agreement label ("3/3 (rung)") for judged runs; empty
+    /// when the run has no multi-rep verdict data.
     pub judge_agreement: String,
     /// Review F3 #3: CSRF token (also set as a cookie on this GET) for the
     /// island's launch dialog.
@@ -714,9 +716,17 @@ async fn gallery(State(state): State<SharedState>, Path(run_id): Path<String>) -
     }
     let token = csrf::new_token();
     // Track C: judge agreement over the per-rep verdicts (empty when the run
-    // predates multi-rep judging or no rep gated).
+    // predates multi-rep judging or no rep gated). The gallery line carries
+    // the operative verdict's ladder rung: reps on other rungs were a
+    // different judge and don't count toward the rate.
     let judge_agreement = match state.store.get_run_judge_verdicts(&run.id).await {
-        Ok(Some(json)) => store::judge_agreement_label(&json, run.winner_lane),
+        Ok(Some(json)) => {
+            let (label, rung) = store::judge_agreement_parts(&json, run.winner_lane);
+            match rung {
+                Some(rung) => format!("{label} ({rung})"),
+                None => label,
+            }
+        }
         _ => String::new(),
     };
     let tpl = GalleryTemplate {

@@ -270,6 +270,58 @@ async fn self_heal_budget_is_respected_on_repeat_failures() {
     clear_mock_env();
 }
 
+/// Track A regression: the lane-total budget clock must survive the self-heal
+/// re-run. The clock used to be set per `run_lane_once` invocation, so every
+/// self-heal reset the 20-min budget (worst case
+/// (1+self_heal_attempts)×deadline). With a tiny `lane_total_deadline` and a
+/// slow first attempt, the SECOND attempt must be cut short by the budget
+/// carried from the first: total wall work bounded by one budget.
+#[tokio::test(flavor = "multi_thread")]
+async fn lane_total_budget_survives_the_self_heal_rerun() {
+    let _env = ENV_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("mock-self-heal-budget.json");
+    set_mock_env(&state_path);
+    // The first implementer attempt burns 500ms inside the sprite; the budget
+    // (400ms) is exhausted by the time the self-heal re-run would start.
+    std::env::set_var("MOCK_EXEC_MS", "500");
+    let (mut ctx, store) = test_ctx(dir.path()).await;
+    Arc::get_mut(&mut ctx).unwrap().config.lane_total_deadline = Duration::from_millis(400);
+    let ctx = ctx.clone();
+
+    let harness = HarnessMode::Command {
+        impl_command: impl_command_always_fails(),
+        val_command: validator_pass_command(),
+    };
+    let run = start_case(&ctx, harness).await;
+    let final_run = wait_terminal(&store, &run.id).await;
+    assert_eq!(final_run.status, "failed");
+
+    let lane = store.get_lane(&run.id, 0).await.unwrap().unwrap();
+    assert_eq!(lane.self_heal_attempts, 1, "the self-heal was attempted");
+    assert!(
+        lane.error
+            .as_deref()
+            .is_some_and(|error| error.contains("lane budget exhausted")),
+        "the re-run must be cut short by the carried budget: {:?}",
+        lane.error
+    );
+    // The budget stop ran the terminal bookkeeping: no SECOND implementer
+    // exec, no fresh sprite create for the aborted re-run. The wall work was
+    // bounded by one budget, not (1+self_heals)×budget.
+    assert_create_count(&state_path, 1);
+    let impl_count = std::fs::read_to_string(
+        dir.path()
+            .join("data/work")
+            .join(&run.id)
+            .join("lane-0/impl-count"),
+    )
+    .unwrap_or_default();
+    assert_eq!(impl_count.trim(), "1", "no second implementer pass");
+    std::env::set_var("MOCK_EXEC_MS", "0");
+    clear_mock_env();
+}
+
 /// Track B: review-loop stops (no progress, repeated findings) are quality
 /// verdicts, not infra failures — they must NOT burn a self-heal attempt.
 #[tokio::test(flavor = "multi_thread")]
