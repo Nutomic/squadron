@@ -197,6 +197,7 @@ async fn fixture_gallery() -> Response {
         events_url: "/__fixtures/events".to_owned(),
         snapshot_url: "/__fixtures/run".to_owned(),
         status: "judged".to_owned(),
+        judge_agreement: "2/3".to_owned(),
         csrf_token: String::new(),
     };
     Html(tpl.render().unwrap_or_default()).into_response()

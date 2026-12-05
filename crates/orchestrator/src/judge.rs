@@ -134,6 +134,111 @@ pub async fn run_judge_ladder(
     .map_err(|_| "judge: deadline exceeded".to_owned())?
 }
 
+/// Track C: multi-rep judge outcome. `operative` is the FIRST rep that
+/// produced a gated verdict (identical downstream behavior to the single-shot
+/// ladder); `rep_winners` records the winner lane of every rep that gated (a
+/// failed rep contributes nothing — it "just doesn't count"); `total_cost_usd`
+/// sums the successful reps' known spend so run cost stays truthful.
+pub struct JudgeRepsOutcome {
+    pub operative: Option<JudgeVerdict>,
+    pub rep_winners: Vec<Option<i64>>,
+    pub total_cost_usd: Option<f64>,
+    pub attempted_reps: usize,
+    pub last_error: Option<String>,
+}
+
+/// Track C: judge the same validated lane set `reps` times for
+/// self-consistency. Rep 1 runs the existing ladder (PrimaryWithImages →
+/// TextOnly fallback stays); reps 2..N run the PRIMARY rung only — a failed
+/// rep is not a fallback, it is simply not counted. Each rep independently
+/// passes the JSON-schema gate + injection scan inside `judge_once`, and each
+/// rep reuses the ladder's per-attempt deadline sizing (`deadline / 2`), so a
+/// rep can never exceed the existing judge deadline.
+#[allow(clippy::too_many_arguments)] // mirrors run_judge_ladder's shape
+pub async fn run_judge_reps(
+    client: &MachineLlmClient,
+    session: &str,
+    brief: &str,
+    reports: &[LaneJudgeReport],
+    extracts: &[String],
+    images: &[Option<String>],
+    contexts: &[LaneJudgeContext],
+    deadline: Duration,
+    reps: usize,
+) -> JudgeRepsOutcome {
+    let mut outcome = JudgeRepsOutcome {
+        operative: None,
+        rep_winners: Vec::new(),
+        total_cost_usd: None,
+        attempted_reps: 0,
+        last_error: None,
+    };
+    if reps == 0 || reports.is_empty() {
+        if reports.is_empty() {
+            outcome.last_error = Some("judge: no validator reports".to_owned());
+        }
+        return outcome;
+    }
+    let lane_indices: Vec<usize> = reports.iter().map(|r| r.lane_idx).collect();
+    let opts = GateOptions {
+        expected_variants: None,
+        max_verdict_sentences: Some(2),
+        expected_lane_indices: Some(lane_indices),
+    };
+    let prompt = prompts::judge_prompt(brief, reports, extracts, contexts);
+    let primary = JudgeAttempt {
+        rung: JudgeRung::PrimaryWithImages,
+        model: llm_gateway::JUDGE_MODEL,
+        with_images: true,
+    };
+    let mut costs: Vec<f64> = Vec::new();
+    for rep in 0..reps {
+        outcome.attempted_reps += 1;
+        let result = if rep == 0 {
+            run_judge_ladder(
+                client, session, brief, reports, extracts, images, contexts, deadline,
+            )
+            .await
+        } else {
+            let call = judge_once(client, session, &prompt, reports, images, &opts, &primary);
+            timeout_at(Instant::now() + deadline / 2, call)
+                .await
+                .map_err(|_| {
+                    format!(
+                        "judge: {} deadline exceeded",
+                        JudgeRung::PrimaryWithImages.label()
+                    )
+                })
+                .flatten()
+                .and_then(|(output, cost_usd)| {
+                    Ok(JudgeVerdict {
+                        output,
+                        cost_usd,
+                        rung: JudgeRung::PrimaryWithImages,
+                    })
+                })
+        };
+        match result {
+            Ok(verdict) => {
+                outcome.rep_winners.push(Some(verdict.output.winner as i64));
+                if let Some(cost) = verdict.cost_usd {
+                    costs.push(cost);
+                }
+                if outcome.operative.is_none() {
+                    outcome.operative = Some(verdict);
+                }
+            }
+            Err(e) => outcome.last_error = Some(e),
+        }
+    }
+    outcome.total_cost_usd = if costs.is_empty() {
+        None
+    } else {
+        Some(costs.iter().sum())
+    };
+    outcome
+}
+
 async fn judge_once(
     client: &MachineLlmClient,
     session: &str,

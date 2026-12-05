@@ -57,6 +57,8 @@ pub fn router(state: SharedState) -> Router {
         .route("/", get(index))
         .route("/runs", get(runs_page))
         .route("/runs/table", get(runs_table))
+        // Track D: cross-run quality leaderboard, grouped by agent count.
+        .route("/leaderboard", get(leaderboard_page))
         // Wave C: the dialog flow replaces the direct form submit —
         // preview is stateless, /runs (confirm) is the only persistence.
         .route("/api/preview", post(preview))
@@ -348,12 +350,14 @@ pub(crate) fn client_ip(headers: &HeaderMap, info: ConnectInfo<SocketAddr>) -> S
 #[template(path = "runs.html")]
 pub struct RunsTemplate {
     pub rows: Vec<RunRow>,
+    pub calibration: Vec<CalibRow>,
 }
 
 #[derive(Template)]
 #[template(path = "runs_table.html")]
 pub struct RunsTableTemplate {
     pub rows: Vec<RunRow>,
+    pub calibration: Vec<CalibRow>,
 }
 
 pub struct RunRow {
@@ -365,18 +369,90 @@ pub struct RunRow {
     pub created: String,
     /// Full-precision timestamp kept for the hover title only.
     pub created_full: String,
+    /// Track C: judge agreement for judged runs ("3/3" reps agreeing with the
+    /// winner), empty when the run has no multi-rep data.
+    pub judge_agreement: String,
+}
+
+/// Track C: one validator-model calibration line for the /runs stats block.
+pub struct CalibRow {
+    pub val_model: String,
+    pub lanes: String,
+    /// Lanes that finally lost, and how many the validator flagged.
+    pub flagged_lost: String,
+    /// Lanes that finally won, and how many the validator flagged.
+    pub flagged_won: String,
 }
 
 async fn runs_page(State(state): State<SharedState>) -> HtmlResponse<String> {
     let rows = load_rows(&state.store).await;
-    let tpl = RunsTemplate { rows };
+    let calibration = load_calibration(&state.store).await;
+    let tpl = RunsTemplate { rows, calibration };
     HtmlResponse(tpl.render().unwrap_or_default())
 }
 
 async fn runs_table(State(state): State<SharedState>) -> HtmlResponse<String> {
     let rows = load_rows(&state.store).await;
-    let tpl = RunsTableTemplate { rows };
+    let calibration = load_calibration(&state.store).await;
+    let tpl = RunsTableTemplate { rows, calibration };
     HtmlResponse(tpl.render().unwrap_or_default())
+}
+
+/// Track D: quality-per-run leaderboard, one row per agent count
+/// (`runs.n_lanes`). Render-form strings are built here so the template stays
+/// dumb; the numeric work happens in `store::leaderboard`.
+#[derive(Template)]
+#[template(path = "leaderboard.html")]
+pub struct LeaderboardTemplate {
+    pub rows: Vec<LeaderboardRow>,
+}
+
+pub struct LeaderboardRow {
+    pub n_lanes: String,
+    pub runs: String,
+    pub mean_cost: String,
+    pub mean_quality: String,
+    pub win_rate_spread: String,
+    pub mean_agreement: String,
+    pub self_heals: String,
+}
+
+async fn leaderboard_page(State(state): State<SharedState>) -> HtmlResponse<String> {
+    let rows = load_leaderboard(&state.store).await;
+    let tpl = LeaderboardTemplate { rows };
+    HtmlResponse(tpl.render().unwrap_or_default())
+}
+
+/// Track D: render-form leaderboard rows (empty on any store error — the
+/// page renders its empty state instead of failing).
+async fn load_leaderboard(store: &Store) -> Vec<LeaderboardRow> {
+    match store.leaderboard().await {
+        Ok(groups) => groups
+            .into_iter()
+            .map(|g| LeaderboardRow {
+                n_lanes: g.n_lanes.to_string(),
+                runs: g.runs.to_string(),
+                mean_cost: match g.mean_cost {
+                    Some(c) => format!("${c:.2}"),
+                    None => "-".to_owned(),
+                },
+                mean_quality: match g.mean_quality {
+                    Some(q) => format!("{q:.0}"),
+                    None => "-".to_owned(),
+                },
+                win_rate_spread: match g.win_rate_spread {
+                    Some(spread) => format!("{:.0}%", spread * 100.0),
+                    None => "-".to_owned(),
+                },
+                mean_agreement: match g.mean_agreement {
+                    Some(rate) => format!("{:.0}%", rate * 100.0),
+                    None => "-".to_owned(),
+                },
+                self_heals: g.self_heals.to_string(),
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    }
 }
 
 async fn load_rows(store: &Store) -> Vec<RunRow> {
@@ -385,8 +461,19 @@ async fn load_rows(store: &Store) -> Vec<RunRow> {
             // The subtitle promises "newest first" — enforce it here.
             runs.sort_by_key(|a| std::cmp::Reverse(a.created_at));
             let now_ms = Utc::now().timestamp_millis();
-            runs.into_iter()
-                .map(|r| RunRow {
+            let mut rows = Vec::with_capacity(runs.len());
+            for r in runs {
+                // Track C: agreement data lives on the run row's per-rep
+                // verdicts JSON; judged runs read it back per line.
+                let judge_agreement = if r.winner_lane.is_some() {
+                    match store.get_run_judge_verdicts(&r.id).await {
+                        Ok(Some(json)) => store::judge_agreement_label(&json, r.winner_lane),
+                        _ => String::new(),
+                    }
+                } else {
+                    String::new()
+                };
+                rows.push(RunRow {
                     id: r.id,
                     // F25: the id column is gone; the brief column got the
                     // freed space and clamps to two lines in the template.
@@ -395,9 +482,28 @@ async fn load_rows(store: &Store) -> Vec<RunRow> {
                     n_lanes: r.n_lanes,
                     created: fmt_relative(r.created_at, now_ms),
                     created_full: fmt_utc(r.created_at),
-                })
-                .collect()
+                    judge_agreement,
+                });
+            }
+            rows
         }
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Track C: validator calibration aggregates for the /runs stats block
+/// (empty on any store error — the table renders without the block).
+async fn load_calibration(store: &Store) -> Vec<CalibRow> {
+    match store.validator_calibration().await {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|c| CalibRow {
+                val_model: c.val_model,
+                lanes: c.lanes.to_string(),
+                flagged_lost: format!("{}/{}", c.flagged_lost, c.lost),
+                flagged_won: format!("{}/{}", c.flagged_won, c.won),
+            })
+            .collect(),
         Err(_) => Vec::new(),
     }
 }
@@ -527,6 +633,9 @@ pub struct GalleryTemplate {
     pub events_url: String,
     pub snapshot_url: String,
     pub status: String,
+    /// Track C: judge agreement label ("3/3") for judged runs; empty when the
+    /// run has no multi-rep verdict data.
+    pub judge_agreement: String,
     /// Review F3 #3: CSRF token (also set as a cookie on this GET) for the
     /// island's launch dialog.
     pub csrf_token: String,
@@ -604,12 +713,19 @@ async fn gallery(State(state): State<SharedState>, Path(run_id): Path<String>) -
         }
     }
     let token = csrf::new_token();
+    // Track C: judge agreement over the per-rep verdicts (empty when the run
+    // predates multi-rep judging or no rep gated).
+    let judge_agreement = match state.store.get_run_judge_verdicts(&run.id).await {
+        Ok(Some(json)) => store::judge_agreement_label(&json, run.winner_lane),
+        _ => String::new(),
+    };
     let tpl = GalleryTemplate {
         run_id: run.id.clone(),
         brief: run.brief.clone(),
         events_url: format!("/{}/events", run.id),
         snapshot_url: format!("/api/runs/{}", run.id),
         status: run.status.clone(),
+        judge_agreement,
         csrf_token: token.clone(),
     };
     let mut res = HtmlResponse(tpl.render().unwrap_or_default()).into_response();

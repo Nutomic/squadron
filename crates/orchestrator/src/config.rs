@@ -52,6 +52,12 @@ pub struct PipelineConfig {
     /// 10-lane burst comfortably under the platform's 10-per-minute org
     /// rate limit, so normal operation never sees the error.
     pub sprite_create_spacing: Duration,
+    /// Track C: judge self-consistency — how many times the PRIMARY judge
+    /// rung independently judges the same validated lane set. Rep 1 keeps
+    /// the full ladder (TextOnly fallback); the first rep whose verdict
+    /// passes the gate + injection scan is the operative verdict. Every rep
+    /// that gates counts toward the persisted agreement rate.
+    pub judge_reps: usize,
 }
 
 /// Wave D: global default for concurrent lane sprites (org limit is 10
@@ -82,6 +88,9 @@ impl PipelineConfig {
         if self.max_running_slots == 0 || self.max_running_slots > 10 {
             return Err("max_running_slots must be in 1..=10".to_owned());
         }
+        if self.judge_reps == 0 || self.judge_reps > 10 {
+            return Err("judge_reps must be in range 1..=10".to_owned());
+        }
         Ok(())
     }
 }
@@ -111,6 +120,7 @@ impl Default for PipelineConfig {
             slot_requeue_backoff: Duration::from_secs(2),
             rate_limit_requeue_backoff: Duration::from_secs(60),
             sprite_create_spacing: Duration::from_secs(7),
+            judge_reps: 3,
         }
     }
 }

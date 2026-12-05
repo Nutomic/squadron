@@ -1301,7 +1301,7 @@ async fn header_star_svg_is_intrinsically_sized() {
         let html = body_string(res.into_body()).await;
         assert!(
             html.contains(r#"width="20" height="20" viewBox="0 0 64 64""#),
-            "header logo needs intrinsic dimensions on {uri}: {html}"
+            "header logo (jets formation) needs intrinsic dimensions on {uri}: {html}"
         );
     }
 }
@@ -1489,5 +1489,124 @@ async fn sse_stream_ends_when_hub_reports_terminal_status() {
     assert!(
         frames.len() >= 2,
         "initial snapshot plus a wake-driven update expected"
+    );
+}
+
+/// Track C: the run gallery page shows the judge agreement chip, and the
+/// runs table carries a per-run agreement line.
+#[tokio::test]
+async fn agreement_renders_on_gallery_and_runs_table() {
+    let (app, store) = app().await;
+    let run = store.create_run("brief", 3, 100).await.unwrap();
+    store
+        .finish_run(&run.id, "judged", "Winner.", 0, Some(1.0), 200)
+        .await
+        .unwrap();
+    store
+        .set_run_judge_verdicts(&run.id, "[0, 0, 1]")
+        .await
+        .unwrap();
+
+    let gallery = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/{}", run.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gallery.status(), StatusCode::OK);
+    let html = body_string(gallery.into_body()).await;
+    assert!(
+        html.contains("judge agreement 2/3"),
+        "gallery must render the agreement chip: {html}"
+    );
+
+    let runs = app
+        .clone()
+        .oneshot(Request::builder().uri("/runs").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let html = body_string(runs.into_body()).await;
+    assert!(
+        html.contains("Judge agreement") && html.contains("2/3"),
+        "runs table must carry the per-run agreement line: {html}"
+    );
+}
+
+/// Track D: /leaderboard renders the grouped table for judged runs, carries
+/// the active nav pill, uses no inline styles (strict CSP), and the nav link
+/// shows up on the other pages.
+#[tokio::test]
+async fn leaderboard_route_renders_with_nav_link() {
+    let (app, store) = app().await;
+    // Seed one judged 3-lane run: glm winner, quality 80, cost $1.00.
+    let run = store.create_run("brief", 3, 100).await.unwrap();
+    store.insert_lane(&run.id, 0, "{}").await.unwrap();
+    store
+        .start_impl(&run.id, 0, "sprite", "url", "glm-5.3-flash", 0, 0)
+        .await
+        .unwrap();
+    store
+        .start_validation(&run.id, 0, "deepseek-v4.1-flash", 0, 0)
+        .await
+        .unwrap();
+    store
+        .finish_validation(&run.id, 0, "pass", "summary", 80.0)
+        .await
+        .unwrap();
+    store
+        .finish_run(&run.id, "judged", "Winner.", 0, Some(1.0), 200)
+        .await
+        .unwrap();
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/leaderboard")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let html = body_string(res.into_body()).await;
+    for marker in [
+        "Mean winner quality",
+        "Win-rate spread",
+        "Mean judge agreement",
+        "Self-heal recoveries",
+    ] {
+        assert!(html.contains(marker), "leaderboard table header: {html}");
+    }
+    for value in [">3<", ">1<", "$1.00", ">80<", "-"] {
+        assert!(
+            html.contains(value),
+            "leaderboard row value {value}: {html}"
+        );
+    }
+    assert!(
+        !html.contains("<style") && !html.contains(r#"style=""#),
+        "strict CSP: no inline styles on the leaderboard"
+    );
+    assert!(
+        html.contains(r#"<a href="/leaderboard""#) && html.contains(r#"aria-current="page""#),
+        "leaderboard nav pill is active on /leaderboard: {html}"
+    );
+
+    // The nav link is reachable from the other pages too.
+    let res = app
+        .clone()
+        .oneshot(Request::builder().uri("/runs").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let html = body_string(res.into_body()).await;
+    assert!(
+        html.contains(r#"<a href="/leaderboard""#),
+        "nav must link to /leaderboard: {html}"
     );
 }

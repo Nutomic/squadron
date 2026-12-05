@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}Squadron — leaderboard{% endblock %}
+{% block nav_leaderboard %}text-primary font-medium bg-[#EEF2FF]{% endblock %}
+{% block nav_leaderboard_attr %}aria-current="page"{% endblock %}
+{% block content %}
+<div class="max-w-7xl mx-auto px-4 pt-8 pb-6 flex flex-wrap items-center gap-3">
+  <div>
+    <h1 class="text-2xl font-semibold tracking-tight">Leaderboard</h1>
+    <p class="text-sm text-base-content/65 mt-0.5">Judged runs grouped by agent count: cost, winner quality, judge agreement and self-heal recoveries.</p>
+  </div>
+  <div class="flex-1"></div>
+</div>
+<div class="max-w-7xl mx-auto px-4 pb-12">
+  {% if rows.len() == 0 %}
+  <div class="bg-base-100 border border-base-300 rounded-xl">
+    <div class="flex flex-col items-center gap-3 text-center px-4 py-16">
+      <p class="text-base font-medium text-base-content">No judged runs yet</p>
+      <p class="text-sm text-base-content/65">The leaderboard fills in as runs finish and get judged.</p>
+      <a href="/" class="btn btn-primary btn-sm rounded-full px-5 font-semibold border-0 min-h-[40px]">Launch one</a>
+    </div>
+  </div>
+  {% else %}
+  <div class="bg-base-100 border border-base-300 rounded-xl overflow-x-auto">
+    <table class="runs-table w-full min-w-[720px]">
+      <thead>
+        <tr>
+          <th>Agents</th>
+          <th>Runs</th>
+          <th>Mean cost</th>
+          <th>Mean winner quality</th>
+          <th>Win-rate spread</th>
+          <th>Mean judge agreement</th>
+          <th>Self-heal recoveries</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in rows %}
+        <tr>
+          <td class="mono-num text-base-content font-medium">{{ row.n_lanes }}</td>
+          <td class="mono-num text-base-content/70">{{ row.runs }}</td>
+          <td class="mono-num text-base-content/70">{{ row.mean_cost }}</td>
+          <td class="mono-num text-base-content/70">{{ row.mean_quality }}</td>
+          <td class="mono-num text-base-content/70">{{ row.win_rate_spread }}</td>
+          <td class="mono-num text-base-content/70">{{ row.mean_agreement }}</td>
+          <td class="mono-num text-base-content/70">{{ row.self_heals }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}
