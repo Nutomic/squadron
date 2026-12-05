@@ -563,12 +563,14 @@ async fn execute_run(
             let _ = persist_judge_verdict(
                 &ctx,
                 &run_id,
-                &fallback_verdict(&validated, "judge phase error"),
-                Some(0.0),
-                decompose_cost,
-                final_status,
-                judge::JudgeRung::Deterministic.label(),
-                "[]",
+                JudgeVerdictArgs {
+                    verdict: &fallback_verdict(&validated, "judge phase error"),
+                    judge_cost: Some(0.0),
+                    decompose_cost,
+                    final_status,
+                    rung: judge::JudgeRung::Deterministic.label(),
+                    verdicts_json: "[]",
+                },
             )
             .await;
         }
@@ -731,7 +733,7 @@ async fn run_lane_once(
                     let _ = ctx
                         .store
                         .append_lane_event(
-                            &run_id,
+                            run_id,
                             idx,
                             now_ms(),
                             "log",
@@ -760,7 +762,7 @@ async fn run_lane_once(
                     let _ = ctx
                         .store
                         .append_lane_event(
-                            &run_id,
+                            run_id,
                             idx,
                             now_ms(),
                             "log",
@@ -783,7 +785,7 @@ async fn run_lane_once(
                 let _ = ctx
                     .store
                     .append_lane_event(
-                        &run_id,
+                        run_id,
                         idx,
                         ts,
                         "log",
@@ -810,7 +812,7 @@ async fn run_lane_once(
                     // lane so the next attempt starts clean.
                     let sprite_name = ctx
                         .store
-                        .get_lane(&run_id, idx)
+                        .get_lane(run_id, idx)
                         .await
                         .ok()
                         .flatten()
@@ -818,7 +820,7 @@ async fn run_lane_once(
                     if let Some(name) = &sprite_name {
                         let _ = ctx.sprite.destroy(name).await;
                     }
-                    let _ = ctx.store.set_lane_error(&run_id, idx, "").await;
+                    let _ = ctx.store.set_lane_error(run_id, idx, "").await;
                     // The harness choice may have been an install failure;
                     // invalidate so the next attempt re-probes the chain.
                     if let Some(name) = &sprite_name {
@@ -895,14 +897,14 @@ async fn run_lane_once(
                 return stop_lane_budget(ctx, run_id, idx).await;
             }
             let res = run_validator_phase(
-                &ctx,
-                &run_id,
+                ctx,
+                run_id,
                 idx,
                 &sprite_name,
                 &impl_url,
                 &impl_out,
                 tarball_bytes.as_deref(),
-                &harness,
+                harness,
             )
             .await;
             match res {
@@ -914,7 +916,7 @@ async fn run_lane_once(
                         let _ = ctx
                             .store
                             .append_lane_event(
-                                &run_id,
+                                run_id,
                                 idx,
                                 ts,
                                 "log",
@@ -947,7 +949,7 @@ async fn run_lane_once(
             let _ = ctx
                 .store
                 .append_lane_event(
-                    &run_id,
+                    run_id,
                     idx,
                     now_ms(),
                     "log",
@@ -961,7 +963,7 @@ async fn run_lane_once(
         let stored_verdict = if needs_revision { "fail" } else { "pass" };
         ctx.store
             .finish_validation(
-                &run_id,
+                run_id,
                 idx,
                 stored_verdict,
                 &val_out.summary,
@@ -970,7 +972,7 @@ async fn run_lane_once(
             .await
             .map_err(|e| e.to_string())?;
         if let Some(cost) = val_out.cost_usd {
-            ctx.store.add_lane_cost(&run_id, idx, cost).await.ok();
+            ctx.store.add_lane_cost(run_id, idx, cost).await.ok();
         }
         if !needs_revision {
             transition(ctx, run_id, idx, LaneState::Validated).await?;
@@ -1015,14 +1017,14 @@ async fn run_lane_once(
             return stop_lane_budget(ctx, run_id, idx).await;
         }
         match run_revision_pass(
-            &ctx,
-            &run_id,
+            ctx,
+            run_id,
             idx,
             &sprite_name,
             &variant_json,
             &plan_rule,
             &report,
-            &harness,
+            harness,
             revisions,
         )
         .await
@@ -2332,28 +2334,36 @@ async fn run_judge_phase(
     persist_judge_verdict(
         ctx,
         run_id,
-        &verdict,
-        judge_cost,
-        decompose_cost,
-        final_status,
-        rung,
-        &verdicts_json,
+        JudgeVerdictArgs {
+            verdict: &verdict,
+            judge_cost,
+            decompose_cost,
+            final_status,
+            rung,
+            verdicts_json: &verdicts_json,
+        },
     )
     .await
+}
+
+/// Arguments to `persist_judge_verdict` (everything past ctx/run_id) so the
+/// call stays within the workspace clippy argument limit.
+struct JudgeVerdictArgs<'a> {
+    verdict: &'a JudgeOutput,
+    judge_cost: Option<f64>,
+    decompose_cost: Option<f64>,
+    final_status: &'a str,
+    rung: &'a str,
+    /// Track C: JSON array of per-rep judge outcomes ({winner, rung} entries,
+    /// null winner allowed); empty when the verdict came from the
+    /// deterministic fallback.
+    verdicts_json: &'a str,
 }
 
 async fn persist_judge_verdict(
     ctx: &PipelineCtx,
     run_id: &str,
-    verdict: &JudgeOutput,
-    judge_cost: Option<f64>,
-    decompose_cost: Option<f64>,
-    final_status: &str,
-    rung: &str,
-    // Track C: JSON array of per-rep judge outcomes ({winner, rung} entries,
-    // null winner allowed); empty when the verdict came from the
-    // deterministic fallback.
-    verdicts_json: &str,
+    args: JudgeVerdictArgs<'_>,
 ) -> Result<(), String> {
     let ts = now_ms();
     // compute total cost from lanes + judge
@@ -2365,8 +2375,8 @@ async fn persist_judge_verdict(
     // R2 finding 3: total run cost = per-lane costs + judge cost +
     // decomposition call cost (Wave B; each retry attempt's spend included).
     let mut known: Vec<f64> = lanes.iter().filter_map(|l| l.cost_usd).collect();
-    known.extend(judge_cost);
-    known.extend(decompose_cost);
+    known.extend(args.judge_cost);
+    known.extend(args.decompose_cost);
     let total_cost = if known.is_empty() {
         None
     } else {
@@ -2375,9 +2385,9 @@ async fn persist_judge_verdict(
     ctx.store
         .finish_run(
             run_id,
-            final_status,
-            &verdict.verdict_card,
-            verdict.winner as i64,
+            args.final_status,
+            &args.verdict.verdict_card,
+            args.verdict.winner as i64,
             total_cost,
             ts,
         )
@@ -2389,14 +2399,14 @@ async fn persist_judge_verdict(
     // historical `judge_brief_fulfillment` name (no migration churn); the
     // JSON shape {state, evidence} is unchanged, only its meaning moved from
     // the parent brief to the winner's assigned case.
-    if let Ok(json) = serde_json::to_string(&verdict.case_fulfillment) {
+    if let Ok(json) = serde_json::to_string(&args.verdict.case_fulfillment) {
         let _ = ctx.store.set_judge_brief_fulfillment(run_id, &json).await;
     }
     // Track C: persist the per-rep judge verdicts (best-effort; the run's
     // verdict itself stays the source of truth).
     let _ = ctx
         .store
-        .set_run_judge_verdicts(run_id, verdicts_json)
+        .set_run_judge_verdicts(run_id, args.verdicts_json)
         .await;
     for l in &lanes {
         let _ = ctx
@@ -2406,7 +2416,13 @@ async fn persist_judge_verdict(
         // F29: audit which ladder rung actually served the verdict.
         let _ = ctx
             .store
-            .append_lane_event(run_id, l.idx, ts, "log", &format!("judge_rung: {rung}"))
+            .append_lane_event(
+                run_id,
+                l.idx,
+                ts,
+                "log",
+                &format!("judge_rung: {}", args.rung),
+            )
             .await;
     }
     // The run is terminal: nothing can change screenshot states anymore, so

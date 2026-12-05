@@ -229,12 +229,10 @@ pub async fn run_judge_reps(
                         )
                     })
                     .flatten()
-                    .and_then(|(output, cost_usd)| {
-                        Ok(JudgeVerdict {
-                            output,
-                            cost_usd,
-                            rung: JudgeRung::PrimaryWithImages,
-                        })
+                    .map(|(output, cost_usd)| JudgeVerdict {
+                        output,
+                        cost_usd,
+                        rung: JudgeRung::PrimaryWithImages,
                     })
             };
             match result {
