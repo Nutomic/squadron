@@ -24,8 +24,8 @@ use std::io::Read;
 use flate2::read::GzDecoder;
 use prompts::data_block;
 
-use crate::harness::sanitize_excerpt;
 use crate::net;
+use crate::util::sanitize_excerpt;
 
 /// Per-file excerpt cap (~10KB of text per key file).
 pub const EVIDENCE_FILE_CAP_BYTES: usize = 10 * 1024;
@@ -73,11 +73,7 @@ const MAIN_STEMS: [&str; 4] = ["main", "index", "app", "game"];
 /// (plus a live HTTP probe of the implementer's public URL). Best-effort end
 /// to end: a missing/unreadable tarball yields explicit "unavailable" blocks
 /// (visible evidence beats a silent gap), and never fails the validator turn.
-pub async fn gather_validator_evidence(
-    tarball: Option<&[u8]>,
-    impl_url: &str,
-    allow_loopback: bool,
-) -> String {
+pub async fn gather_validator_evidence(tarball: Option<&[u8]>, impl_url: Option<&str>) -> String {
     let mut blocks = String::new();
 
     // 1. Workdir inventory + file excerpts, derived from the SAME
@@ -231,8 +227,18 @@ pub async fn gather_validator_evidence(
         }
     }
 
-    // 3. HTTP probe of the implementer's public URL: status + first ~2KB.
-    match net::fetch_public_status_body(impl_url, allow_loopback, EVIDENCE_HTTP_CAP_BYTES).await {
+    // 3. HTTP probe of the lane's URL (127.0.0.1 in the lab): status + first
+    //    ~2KB. Lanes without a site URL skip the live-probe blocks — the
+    //    evidence explicitly notes what was NOT probed.
+    let Some(impl_url) = impl_url.filter(|url| !url.trim().is_empty()) else {
+        blocks.push_str(&data_block(
+            "http-probe",
+            "(not probed: the lane has no site URL yet)",
+        ));
+        return blocks;
+    };
+    // Local lanes are loopback by design in the lab (127.0.0.1:<lane port>).
+    match net::fetch_public_status_body(impl_url, true, EVIDENCE_HTTP_CAP_BYTES).await {
         Ok((status, body)) => {
             let body = if body.trim().is_empty() {
                 "(empty body)".to_owned()
@@ -253,12 +259,12 @@ pub async fn gather_validator_evidence(
     }
 
     // 4. F30 security probe: GET /opencode.json and /server.log on the
-    //    public URL. Any 200 exposes agent config or logs (a security
+    //    lane URL. Any 200 exposes agent config or logs (a security
     //    disclosure); the validator's prompt turns a 200 into a hard fail
     //    with a security-array entry naming the exposed path.
     blocks.push_str(&data_block(
         "security-probe",
-        &security_probe_text(impl_url, allow_loopback).await,
+        &security_probe_text(impl_url).await,
     ));
 
     blocks
@@ -266,14 +272,14 @@ pub async fn gather_validator_evidence(
 
 /// F30: build the security-probe DATA payload. Bounded: one GET per
 /// configured path, status (or sanitized transport error) per line.
-pub async fn security_probe_text(url: &str, allow_loopback: bool) -> String {
+pub async fn security_probe_text(url: &str) -> String {
     let mut lines = Vec::with_capacity(SECURITY_PROBE_PATHS.len() + 1);
     lines.push(
         "Serving-protocol probe: any HTTP 200 below exposes agent config or server logs (hard fail; report it in the security array).".to_owned(),
     );
     for path in SECURITY_PROBE_PATHS {
         let target = format!("{}{}", url.trim_end_matches('/'), path);
-        let line = match net::fetch_public_status(&target, allow_loopback).await {
+        let line = match net::fetch_public_status(&target, true).await {
             Ok(status) => format!("GET {target} -> HTTP {status}"),
             Err(e) => format!("GET {target} failed: {}", sanitize_excerpt(&e, 200)),
         };
@@ -319,7 +325,7 @@ fn tar_regular_entries(bytes: &[u8]) -> Result<Vec<(String, u64)>, String> {
             .map_err(|e| format!("tarball path: {e}"))?
             .to_string_lossy()
             .into_owned();
-        let Some(path) = crate::harness::safe_rel_path(&raw) else {
+        let Some(path) = crate::util::safe_rel_path(&raw) else {
             continue;
         };
         if path.contains("node_modules") || path.starts_with(".git/") || path == ".git" {
@@ -341,7 +347,7 @@ fn read_tar_entry(bytes: &[u8], path: &str, cap: usize) -> Option<Vec<u8>> {
     for entry in archive.entries().ok()? {
         let entry = entry.ok()?;
         let raw = entry.path().ok()?.to_string_lossy().into_owned();
-        if crate::harness::safe_rel_path(&raw).as_deref() != Some(path) {
+        if crate::util::safe_rel_path(&raw).as_deref() != Some(path) {
             continue;
         }
         let mut buf = Vec::new();

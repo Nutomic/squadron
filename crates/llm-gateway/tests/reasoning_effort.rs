@@ -1,8 +1,7 @@
 #![allow(clippy::unwrap_used)] // test code: panics on failure are the assertion mechanism
 
-use llm_gateway::sprites_gateway::SpriteRecipe;
 use llm_gateway::{
-    lane_model, ChatMessage, ChatRequest, ContentPart, MachineLlmClient, DEFAULT_REASONING_EFFORT,
+    ChatMessage, ChatRequest, ContentPart, MachineLlmClient, DEFAULT_REASONING_EFFORT,
     DIVERSITY_MODEL, JUDGE_MODEL, REASONING_EFFORT_ENV,
 };
 
@@ -28,13 +27,6 @@ fn machine_style_requests_default_to_low_reasoning() {
         ContentPart::image("data:image/png;base64,AAAA"),
     ]));
     assert_low(&serde_json::to_value(&judge).unwrap(), "judge");
-}
-
-#[test]
-fn sprite_recipe_requests_default_to_low_reasoning() {
-    let recipe = SpriteRecipe::for_model("lane-3", lane_model(0));
-    let request = recipe.build("system", "user");
-    assert_low(&serde_json::to_value(&request).unwrap(), "sprite build");
 }
 
 #[test]

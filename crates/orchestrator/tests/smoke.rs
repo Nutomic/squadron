@@ -1,5 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::panic)] // test code: panics on failure are the assertion mechanism
 
+//! End-to-end pipeline smoke test on the LOCAL execution path: 3 lanes run
+//! through the test-only local command executor, validate, and get judged.
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,54 +15,15 @@ use orchestrator::{
 
 mod common;
 
-use common::wait_secs;
-use sprites_client::{SpriteClient, SpriteConfig};
+use common::{canned_impl, canned_val, wait_secs};
 use store::Store;
 
-fn canned_impl() -> String {
-    serde_json::json!({
-        "summary": "Implemented arcade page",
-        "files": 3,
-        "run_command": "python3 -m http.server 8080",
-        "done": true,
-        "blockers": []
-    })
-    .to_string()
-}
-
-fn canned_val() -> String {
-    serde_json::json!({
-        "verdict": "pass",
-        "features": ["game loop", "score"],
-        "bugs": [],
-        "security": "no issues found",
-        "quality_score": 88.5,
-        "summary": "Detailed validation: implementation matches claims and serves content."
-    })
-    .to_string()
-}
-
 #[tokio::test(flavor = "multi_thread")]
-async fn smoke_pipeline_mock_sprite_n3_judged_and_persisted() {
+async fn smoke_pipeline_local_execution_n3_judged_and_persisted() {
     let dir = tempfile::tempdir().unwrap();
-    let state_path = dir.path().join("mock-sprites.json");
-    std::env::set_var("MOCK_SPRITE_STATE", &state_path);
-    std::env::set_var("MOCK_COLD_START_MS", "0");
-    std::env::set_var("MOCK_CREATE_MS", "0");
-    std::env::set_var("MOCK_EXEC_MS", "0");
 
     let store = Store::connect_in_memory().await.unwrap();
     store.migrate().await.unwrap();
-
-    let sprite = SpriteClient::new(SpriteConfig {
-        cli_path: option_env!("CARGO_BIN_EXE_mock-sprite-cli")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/mock-sprite-cli")
-            }),
-        command_timeout: Duration::from_secs(10),
-        ..SpriteConfig::default()
-    });
 
     let config = PipelineConfig {
         n_lanes: 3,
@@ -82,18 +46,17 @@ async fn smoke_pipeline_mock_sprite_n3_judged_and_persisted() {
     let hub_registry: HubRegistry = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
     let ctx = Arc::new(PipelineCtx {
         store: store.clone(),
-        sprite,
         machine_llm: None, // fallback judge
         sse: hub.clone(),
         screenshots,
         config,
         slots,
-        harness_cache: std::sync::Arc::new(orchestrator::harness::HarnessCache::new()),
         hub_registry: Some(hub_registry.clone()),
         lane_queue: None,
-        create_throttle: std::sync::Arc::new(orchestrator::SpriteCreateThrottle::disabled()),
     });
 
+    // The test-only local executor: implementer commands run with the lane's
+    // folder copy as cwd, so each lane drops a distinct marker file.
     let harness = HarnessMode::Command {
         impl_command: format!(
             "echo '<h1>hi</h1>' > index.html; echo '{}'",
@@ -105,6 +68,7 @@ async fn smoke_pipeline_mock_sprite_n3_judged_and_persisted() {
         brief: "Build a 90s arcade game".to_owned(),
         n_lanes: 3,
         harness,
+        target_dir: None,
     };
 
     let run = orchestrator::start_run(ctx.clone(), req).await.unwrap();
@@ -156,6 +120,34 @@ async fn smoke_pipeline_mock_sprite_n3_judged_and_persisted() {
         assert!(lane.tarball_path.is_some(), "artifacts tarball recorded");
         assert!(lane.tokei_json.is_some(), "tokei recorded");
         assert!(lane.console_tail.is_some(), "console tail recorded");
+        // Squadron Lab: the lane's folder copy exists under the data root and
+        // holds the file the implementer (test command) wrote.
+        let local_path = lane.local_path.clone().expect("lane local_path recorded");
+        let lane_dir = PathBuf::from(&local_path);
+        assert!(
+            lane_dir.starts_with(
+                dir.path()
+                    .join("data")
+                    .join("runs")
+                    .join(&run.id)
+                    .join("lanes")
+            ),
+            "local_path must live under runs/<run>/lanes: {local_path}"
+        );
+        assert!(
+            lane_dir.join("index.html").is_file(),
+            "the implementer command ran in the lane folder copy"
+        );
+        assert!(
+            dir.path()
+                .join("data")
+                .join("runs")
+                .join(&run.id)
+                .join(format!("lane-{}", lane.idx))
+                .join("source.tar.gz")
+                .is_file(),
+            "artifacts collected next to the lane copy"
+        );
         // R2 finding 2: renders are now ensured before the judge phase, so a
         // completed (judged) run has terminal screenshot states, not pending.
         assert_eq!(
@@ -209,9 +201,4 @@ async fn smoke_pipeline_mock_sprite_n3_judged_and_persisted() {
         hub_registry.read().await.is_empty(),
         "hub registry must not retain a terminal run's hub"
     );
-
-    std::env::remove_var("MOCK_SPRITE_STATE");
-    std::env::remove_var("MOCK_COLD_START_MS");
-    std::env::remove_var("MOCK_CREATE_MS");
-    std::env::remove_var("MOCK_EXEC_MS");
 }

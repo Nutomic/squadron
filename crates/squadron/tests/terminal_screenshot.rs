@@ -21,7 +21,6 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use orchestrator::{PipelineConfig, StatusProbe};
-use sprites_client::SpriteClient;
 use store::Store;
 use tower::ServiceExt;
 
@@ -69,7 +68,7 @@ async fn terminal_app(
         data_dir: dir.path().join("data"),
         ..PipelineConfig::default()
     };
-    let state = AppState::new(store.clone(), SpriteClient::from_env(), config)
+    let state = AppState::new(store.clone(), config)
         .with_static_dir(PathBuf::from(STATIC_DIR))
         .without_pipeline();
     // The queue's probe cell is shared through Arc: wiring a clone patches the
@@ -92,15 +91,12 @@ async fn seed_terminal_run(store: &Store, run_status: &str, screenshot_state: &s
         .unwrap();
     store.insert_lane(&run.id, 0, "{}").await.unwrap();
     store
-        .start_impl(
-            &run.id,
-            0,
-            "sprite-0",
-            "https://lane.example/",
-            "test-model",
-            0,
-            0,
-        )
+        .start_impl(&run.id, 0, Some("/tmp/lane-0"), "test-model", 0, 0)
+        .await
+        .unwrap();
+    // Squadron Lab: the requeue paths key off the lane's local site URL.
+    store
+        .set_lane_impl_url(&run.id, 0, Some("http://127.0.0.1:9/"))
         .await
         .unwrap();
     store.update_lane_state(&run.id, 0, "failed").await.unwrap();

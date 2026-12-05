@@ -7,7 +7,7 @@
 //! deepseek-v4.1-flash text-only, and decomposition uses glm-5.3-flash.
 
 use llm_gateway::{
-    lane_model, SpriteRecipe, DECOMPOSE_MODEL, DIVERSITY_MODEL, IMPLEMENTER_MODEL, JUDGE_MODEL,
+    lane_model, ChatRequest, DECOMPOSE_MODEL, DIVERSITY_MODEL, IMPLEMENTER_MODEL, JUDGE_MODEL,
     JUDGE_TEXT_FALLBACK_MODEL, LANE_MODELS, VALIDATOR_MODEL,
 };
 
@@ -46,19 +46,20 @@ fn every_implementer_lane_is_pinned_to_the_implementer_model() {
 }
 
 #[test]
-fn validator_recipe_runs_the_reviewer_model_with_low_effort() {
-    let recipe = SpriteRecipe::for_model("run-abc-0-val", VALIDATOR_MODEL);
-    assert_eq!(recipe.model(), VALIDATOR_MODEL);
-    let request = recipe.build("system", "user");
+fn validator_requests_run_the_reviewer_model_with_low_effort() {
+    let request = ChatRequest::new(VALIDATOR_MODEL)
+        .system("system")
+        .user("user");
     assert_eq!(request.model, VALIDATOR_MODEL);
     assert_eq!(request.reasoning_effort.as_deref(), Some("low"));
     assert_ne!(request.model, IMPLEMENTER_MODEL);
 }
 
 #[test]
-fn implementer_recipe_runs_the_implementer_model_with_low_effort() {
-    let recipe = SpriteRecipe::for_model("run-abc-0", IMPLEMENTER_MODEL);
-    let request = recipe.build("system", "user");
+fn implementer_requests_run_the_implementer_model_with_low_effort() {
+    let request = ChatRequest::new(IMPLEMENTER_MODEL)
+        .system("system")
+        .user("user");
     assert_eq!(request.model, IMPLEMENTER_MODEL);
     assert_eq!(request.reasoning_effort.as_deref(), Some("low"));
 }

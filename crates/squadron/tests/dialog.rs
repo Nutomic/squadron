@@ -27,10 +27,8 @@ use axum::http::{header, Request, StatusCode};
 use axum::routing::post;
 use axum::Router;
 use http_body_util::BodyExt;
-use llm_gateway::MachineLlmClient;
 use orchestrator::PipelineConfig;
 use serde_json::{json, Value};
-use sprites_client::SpriteClient;
 use store::Store;
 use tower::ServiceExt;
 
@@ -55,8 +53,10 @@ fn completion(content: &str) -> Value {
     })
 }
 
-/// Spawn a local "LLM" answering every chat completion with `content`.
-async fn fake_llm(content: &'static str) -> MachineLlmClient {
+/// Spawn a local "LLM" answering every chat completion with `content`; the
+/// endpoint is seeded into the SQLite config (the state builds its machine
+/// client from the config).
+async fn fake_llm(content: &'static str) -> String {
     let router = Router::new().route(
         "/chat/completions",
         post(move || async move { Json(completion(content)) }),
@@ -68,10 +68,7 @@ async fn fake_llm(content: &'static str) -> MachineLlmClient {
     tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
-    MachineLlmClient::new(
-        "test-key-not-a-secret",
-        format!("http://127.0.0.1:{port}/chat/completions"),
-    )
+    format!("http://127.0.0.1:{port}/chat/completions")
 }
 
 const DECOMPOSE_JSON: &str = r#"{"cases":[
@@ -87,14 +84,16 @@ async fn app_with_llm(content: &'static str) -> (axum::Router, Store, tempfile::
     // F34: file-backed unique DB — an idle-reaped in-memory pool reopens an
     // EMPTY database under load ("no such table: runs").
     let (store, db_dir) = migrated_store().await;
-    let state = AppState::new(
-        store.clone(),
-        SpriteClient::from_env(),
-        PipelineConfig::default(),
-    )
-    .with_machine_llm(fake_llm(content).await)
-    .with_static_dir(PathBuf::from(STATIC_DIR))
-    .without_pipeline();
+    // Squadron Lab: the machine LLM comes from the SQLite config.
+    let endpoint = fake_llm(content).await;
+    store.set_config("base_url", &endpoint).await.unwrap();
+    store
+        .set_config("api_key", "test-key-not-a-secret")
+        .await
+        .unwrap();
+    let state = AppState::new(store.clone(), PipelineConfig::default())
+        .with_static_dir(PathBuf::from(STATIC_DIR))
+        .without_pipeline();
     let app = router(Arc::new(state)).layer(axum::extract::connect_info::MockConnectInfo(
         MOCK_CONNECT_INFO,
     ));
@@ -103,13 +102,9 @@ async fn app_with_llm(content: &'static str) -> (axum::Router, Store, tempfile::
 
 async fn app_no_llm() -> (axum::Router, Store, tempfile::TempDir) {
     let (store, db_dir) = migrated_store().await;
-    let state = AppState::new(
-        store.clone(),
-        SpriteClient::from_env(),
-        PipelineConfig::default(),
-    )
-    .with_static_dir(PathBuf::from(STATIC_DIR))
-    .without_pipeline();
+    let state = AppState::new(store.clone(), PipelineConfig::default())
+        .with_static_dir(PathBuf::from(STATIC_DIR))
+        .without_pipeline();
     let app = router(Arc::new(state)).layer(axum::extract::connect_info::MockConnectInfo(
         MOCK_CONNECT_INFO,
     ));

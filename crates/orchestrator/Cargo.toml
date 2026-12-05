@@ -17,7 +17,6 @@ tar = "0.4"
 flate2 = "1"
 
 store = { path = "../store" }
-sprites-client = { path = "../sprites-client" }
 llm-gateway = { path = "../llm-gateway" }
 prompts = { path = "../prompts" }
 chromiumoxide = "0.9.1"

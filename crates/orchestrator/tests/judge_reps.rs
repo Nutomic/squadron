@@ -6,22 +6,16 @@
 //! each gated rep's winner lane is persisted so the run page can show the
 //! agreement rate.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-
-static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 use axum::extract::{Json as AxumJson, State};
 use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Json, Router};
 use llm_gateway::{MachineLlmClient, JUDGE_MODEL};
-use orchestrator::{
-    HarnessMode, PipelineConfig, PipelineCtx, RunRequest, ScreenshotQueue, SlotSemaphore, SseHub,
-};
+use orchestrator::{HarnessMode, PipelineCtx, RunRequest};
 use serde_json::{json, Value};
-use sprites_client::{SpriteClient, SpriteConfig};
 use store::Store;
 
 mod common;
@@ -179,42 +173,14 @@ fn canned_val() -> String {
 }
 
 async fn test_ctx(dir: &std::path::Path, endpoint: &str, judge_reps: usize) -> Arc<PipelineCtx> {
-    let store = common::migrated_store_in(dir).await;
-    let sprite = SpriteClient::new(SpriteConfig {
-        cli_path: option_env!("CARGO_BIN_EXE_mock-sprite-cli")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/mock-sprite-cli")
-            }),
-        command_timeout: Duration::from_secs(wait_secs()),
-        ..SpriteConfig::default()
-    });
-    let config = PipelineConfig {
-        n_lanes: 2,
-        max_running_slots: 10,
-        retries_per_lane: 0,
-        judge_reps,
-        test_mode: true,
-        data_dir: dir.join("data"),
-        impl_deadline: Duration::from_secs(wait_secs()),
-        val_deadline: Duration::from_secs(wait_secs()),
-        judge_deadline: Duration::from_secs(wait_secs()),
-        ..PipelineConfig::default()
-    };
-    std::fs::create_dir_all(&config.data_dir).unwrap();
-    let screenshots = ScreenshotQueue::with_data_dir(store.clone(), true, config.data_dir.clone());
+    let ctx = common::test_ctx(dir, 2, 0, wait_secs(), wait_secs()).await;
     Arc::new(PipelineCtx {
-        store,
-        sprite,
         machine_llm: Some(Arc::new(MachineLlmClient::new("test-key", endpoint))),
-        sse: SseHub::new(256),
-        screenshots,
-        config,
-        slots: SlotSemaphore::new(10),
-        harness_cache: Arc::new(orchestrator::harness::HarnessCache::new()),
-        hub_registry: None,
-        lane_queue: None,
-        create_throttle: Arc::new(orchestrator::SpriteCreateThrottle::disabled()),
+        config: orchestrator::PipelineConfig {
+            judge_reps,
+            ..ctx.config.clone()
+        },
+        ..(*ctx).clone()
     })
 }
 
@@ -228,6 +194,7 @@ async fn start(ctx: Arc<PipelineCtx>) -> store::Run {
                 impl_command: format!("echo '{}'", canned_impl().replace('\'', "'\\''")),
                 val_command: format!("echo '{}'", canned_val().replace('\'', "'\\''")),
             },
+            target_dir: None,
         },
     )
     .await
@@ -244,13 +211,6 @@ async fn wait_run(store: &Store, run_id: &str) -> store::Run {
         assert!(tokio::time::Instant::now() < deadline, "run did not finish");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-}
-
-fn env_setup(dir: &std::path::Path) {
-    std::env::set_var("MOCK_SPRITE_STATE", dir.join("mock-state.json"));
-    std::env::set_var("MOCK_COLD_START_MS", "0");
-    std::env::set_var("MOCK_CREATE_MS", "0");
-    std::env::set_var("MOCK_EXEC_MS", "0");
 }
 
 async fn assert_rung(store: &Store, run: &store::Run, label: &str) {
@@ -299,9 +259,7 @@ async fn assert_rung(store: &Store, run: &store::Run, label: &str) {
 /// verdicts JSON and a full agreement rate on the operative winner.
 #[tokio::test(flavor = "multi_thread")]
 async fn all_clean_reps_are_recorded_with_full_agreement() {
-    let _env = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    env_setup(dir.path());
     let (endpoint, stub) = spawn_stub(Failure::Clean).await;
     let ctx = test_ctx(dir.path(), &endpoint, 3).await;
     let store = ctx.store.clone();
@@ -343,9 +301,7 @@ async fn all_clean_reps_are_recorded_with_full_agreement() {
 /// the run keeps rep 1's operative verdict and records exactly one entry.
 #[tokio::test(flavor = "multi_thread")]
 async fn one_gated_rep_suffices_and_failed_reps_do_not_count() {
-    let _env = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    env_setup(dir.path());
     let (endpoint, stub) = spawn_stub(Failure::PrimaryAfterFirst).await;
     let ctx = test_ctx(dir.path(), &endpoint, 3).await;
     let store = ctx.store.clone();
@@ -396,9 +352,7 @@ async fn one_gated_rep_suffices_and_failed_reps_do_not_count() {
 /// wall time stays within a single deadline (plus settle margin).
 #[tokio::test(flavor = "multi_thread")]
 async fn overall_deadline_bounds_the_rep_loop() {
-    let _env = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    env_setup(dir.path());
     let (endpoint, stub) = spawn_stub(Failure::FirstFastThenHang).await;
     let mut ctx = test_ctx(dir.path(), &endpoint, 3).await;
     Arc::get_mut(&mut ctx).unwrap().config.judge_deadline = Duration::from_secs(3);
@@ -439,9 +393,7 @@ async fn overall_deadline_bounds_the_rep_loop() {
 /// `judge_reps = 1` restores the single-shot ladder behavior exactly.
 #[tokio::test(flavor = "multi_thread")]
 async fn judge_reps_one_is_the_single_shot_behavior() {
-    let _env = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    env_setup(dir.path());
     let (endpoint, stub) = spawn_stub(Failure::Clean).await;
     let ctx = test_ctx(dir.path(), &endpoint, 1).await;
     let store = ctx.store.clone();

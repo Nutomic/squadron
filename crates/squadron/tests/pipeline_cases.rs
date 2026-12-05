@@ -24,11 +24,10 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
-use orchestrator::{HarnessMode, PipelineConfig};
+use orchestrator::{AgentMode, HarnessMode, PipelineConfig};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-use sprites_client::{SpriteClient, SpriteConfig};
 use squadron::{router, AppState};
 use store::Store;
 
@@ -40,9 +39,6 @@ const STATIC_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/static");
 
 const MOCK_CONNECT_INFO: SocketAddr =
     SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 1234);
-
-/// Serializes the mock-CLI env vars across tests in this binary.
-static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn canned_impl() -> String {
     serde_json::json!({
@@ -85,14 +81,6 @@ fn harness_for(slow_prefix: &str) -> HarnessMode {
     }
 }
 
-fn mock_cli_path() -> PathBuf {
-    option_env!("CARGO_BIN_EXE_mock-sprite-cli")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/mock-sprite-cli")
-        })
-}
-
 fn base_config(dir: &std::path::Path, max_running_slots: usize) -> PipelineConfig {
     PipelineConfig {
         n_lanes: 3,
@@ -106,9 +94,6 @@ fn base_config(dir: &std::path::Path, max_running_slots: usize) -> PipelineConfi
         impl_deadline: Duration::from_secs(wait_secs()),
         val_deadline: Duration::from_secs(wait_secs()),
         judge_deadline: Duration::from_secs(wait_secs()),
-        // F26: no 7s create spacing in tests (the throttle serializes lane
-        // creates process-wide; tests start many lanes in quick succession).
-        sprite_create_spacing: Duration::ZERO,
         ..PipelineConfig::default()
     }
 }
@@ -120,40 +105,23 @@ struct TestEnv {
     // F34: the file-backed store's DB lives here; keep it until the store is
     // dropped.
     _db: tempfile::TempDir,
-    _guard: tokio::sync::MutexGuard<'static, ()>,
 }
 
 /// A pipeline-ENABLED AppState on the mock sprite CLI (no `.without_pipeline`):
 /// exactly the production wiring, with fakes behind the sprite boundary.
 async fn setup(max_running_slots: usize) -> TestEnv {
-    let guard = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    std::env::set_var("MOCK_SPRITE_STATE", dir.path().join("mock-sprites.json"));
-    std::env::set_var("MOCK_COLD_START_MS", "0");
-    std::env::set_var("MOCK_CREATE_MS", "0");
-    std::env::set_var("MOCK_EXEC_MS", "0");
-
     // F34: file-backed unique DB — an idle-reaped in-memory pool reopens an
     // EMPTY database under load ("no such table: runs").
     let (store, db_dir) = common::migrated_store().await;
-    let sprite = SpriteClient::new(SpriteConfig {
-        cli_path: mock_cli_path(),
-        // Load-tolerant ceiling (F34): under full-suite parallel load a mock
-        // CLI invocation can take minutes of wall time; solo it finishes in
-        // milliseconds. Ceiling only.
-        command_timeout: Duration::from_secs(wait_secs()),
-        ..SpriteConfig::default()
-    });
     let config = base_config(dir.path(), max_running_slots);
     std::fs::create_dir_all(&config.data_dir).unwrap();
-    let state =
-        AppState::new(store.clone(), sprite, config).with_static_dir(PathBuf::from(STATIC_DIR));
+    let state = AppState::new(store.clone(), config).with_static_dir(PathBuf::from(STATIC_DIR));
     TestEnv {
         state,
         store,
         _tmp: dir,
         _db: db_dir,
-        _guard: guard,
     }
 }
 
@@ -163,15 +131,9 @@ async fn setup(max_running_slots: usize) -> TestEnv {
 /// production the pickup resumes with the state's real harness; the harness
 /// mode itself is not persisted, so a picked-up run can only ever resume
 /// with the (new) state's own harness.
-fn restart(env: &TestEnv, config: PipelineConfig, harness: HarnessMode) -> AppState {
-    let sprite = SpriteClient::new(SpriteConfig {
-        cli_path: mock_cli_path(),
-        // Load-tolerant ceiling (F34): see setup().
-        command_timeout: Duration::from_secs(wait_secs()),
-        ..SpriteConfig::default()
-    });
+fn restart(env: &TestEnv, config: PipelineConfig, harness: AgentMode) -> AppState {
     std::fs::create_dir_all(&config.data_dir).unwrap();
-    AppState::new(env.store.clone(), sprite, config)
+    AppState::new(env.store.clone(), config)
         .with_static_dir(PathBuf::from(STATIC_DIR))
         .with_pipeline_harness(harness)
 }
@@ -214,6 +176,7 @@ async fn confirm_submitted_cases_execute_to_judged() {
             "a green or red product site".to_owned(),
             cases.clone(),
             harness_for(""),
+            None,
         )
         .await
         .unwrap();
@@ -329,6 +292,7 @@ async fn queued_run_is_picked_up_and_promoted_after_restart() {
                 json!({"label": "s2", "impl_prompt": "slow 2"}),
             ],
             harness_for("sleep 30"),
+            None,
         )
         .await
         .unwrap();
@@ -355,6 +319,7 @@ async fn queued_run_is_picked_up_and_promoted_after_restart() {
             "queued run".to_owned(),
             submitted_cases(),
             harness_for(""),
+            None,
         )
         .await
         .unwrap();

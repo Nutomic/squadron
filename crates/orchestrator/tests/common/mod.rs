@@ -1,5 +1,5 @@
 //! Shared test-only helpers for the orchestrator integration binaries.
-#![allow(clippy::unwrap_used, clippy::expect_used)] // test code: panics on failure are the assertion mechanism
+#![allow(clippy::unwrap_used, clippy::expect_used, dead_code)] // test code; each binary uses a subset
 
 use std::time::Duration;
 
@@ -63,5 +63,89 @@ pub async fn wait_hub_drained(registry: &HubRegistry, run_id: &str) {
             "hub registry never drained the terminal run's channel: {run_id}"
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+// --- Squadron Lab step 1: local-execution test helpers --------------------
+
+use orchestrator::{PipelineConfig, PipelineCtx, ScreenshotQueue, SlotSemaphore, SseHub};
+use std::sync::Arc;
+
+/// Canned implementer output (schema-valid ImplementerOutput JSON).
+pub fn canned_impl() -> String {
+    serde_json::json!({
+        "summary": "Implemented arcade page",
+        "files": 3,
+        "run_command": "python3 -m http.server 8080",
+        "done": true,
+        "blockers": []
+    })
+    .to_string()
+}
+
+/// Canned validator output (schema-valid ValidatorOutput JSON, verdict pass).
+pub fn canned_val() -> String {
+    serde_json::json!({
+        "verdict": "pass",
+        "features": ["game loop", "score"],
+        "bugs": [],
+        "security": "no issues found",
+        "quality_score": 88.5,
+        "summary": "Detailed validation: implementation matches claims and serves content."
+    })
+    .to_string()
+}
+
+/// A local-execution test context: no sprite client, no machine LLM (the
+/// judge uses the deterministic fallback), test-mode screenshot queue.
+#[allow(clippy::too_many_arguments)]
+pub async fn test_ctx(
+    dir: &std::path::Path,
+    n_lanes: usize,
+    retries: usize,
+    impl_deadline_secs: u64,
+    val_deadline_secs: u64,
+) -> Arc<PipelineCtx> {
+    let store = migrated_store_in(dir).await;
+    let config = PipelineConfig {
+        n_lanes,
+        max_running_slots: 10,
+        test_mode: true,
+        data_dir: dir.join("data"),
+        impl_deadline: Duration::from_secs(impl_deadline_secs),
+        val_deadline: Duration::from_secs(val_deadline_secs),
+        judge_deadline: Duration::from_secs(15),
+        retries_per_lane: retries,
+        ..PipelineConfig::default()
+    };
+    std::fs::create_dir_all(&config.data_dir).unwrap();
+    let screenshots = ScreenshotQueue::with_data_dir(store.clone(), true, config.data_dir.clone());
+    let slots = SlotSemaphore::new(config.max_running_slots);
+    Arc::new(PipelineCtx {
+        store: store.clone(),
+        machine_llm: None,
+        sse: SseHub::new(256),
+        screenshots,
+        config,
+        slots,
+        hub_registry: None,
+        lane_queue: None,
+    })
+}
+
+/// Bounded wait for a run to reach a terminal status.
+pub async fn wait_run_terminal(store: &store::Store, run_id: &str, secs: u64) -> store::Run {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        let r = store.get_run(run_id).await.unwrap().unwrap();
+        if r.status == "judged" || r.status == "partial" || r.status == "failed" {
+            return r;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timeout waiting for run {run_id} to finish (status={})",
+            r.status
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }

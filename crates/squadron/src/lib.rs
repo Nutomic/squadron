@@ -3,6 +3,7 @@ mod csrf;
 mod fixture;
 mod ratelimit;
 mod security;
+mod settings;
 mod snapshot;
 mod state;
 mod web;

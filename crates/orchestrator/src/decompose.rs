@@ -13,7 +13,7 @@ use llm_gateway::{machine_session_id, ChatRequest, MachineLlmClient, DECOMPOSE_M
 use prompts::{gate_and_scan_injections, parse, DecomposeOutput, GateOptions, Role};
 use serde_json::{json, Value};
 
-use crate::harness::sanitize_excerpt;
+use crate::util::sanitize_excerpt;
 
 /// Rust hard cap on lanes produced from one brief. The prompt also states it,
 /// but this cap is authoritative: >8 cases are truncated and the truncation

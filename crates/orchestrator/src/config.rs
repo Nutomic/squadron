@@ -17,51 +17,35 @@ pub struct PipelineConfig {
     pub lane_total_deadline: Duration,
     pub retries_per_lane: usize,
     /// Track B (self-heal): after the existing retry budgets are exhausted, a
-    /// hard-failed lane gets this many recovery attempts — each destroys the
-    /// old sprite, spawns a fresh one, and re-runs the implementer phase with
-    /// the failure context injected as DATA. Review-loop stops (no progress /
-    /// revision cap) and the lane-total budget stop are never self-healed.
+    /// hard-failed lane gets this many recovery attempts — each resets the
+    /// lane's folder copy and re-runs the implementer phase with the failure
+    /// context injected as DATA. Review-loop stops (no progress / revision
+    /// cap) and the lane-total budget stop are never self-healed.
     pub self_heal_attempts: usize,
+    /// Squadron Lab data root (`SQUADRON_DATA`): squadron.db,
+    /// `runs/<run_id>/lanes/<n>/` folder copies, artifacts, screenshots.
     pub data_dir: std::path::PathBuf,
-    pub gateway_connector_id: String,
+    /// Test/fixture mode: offline smoke runs (no network probes, placeholder
+    /// screenshots, the test-only local command executor available).
     pub test_mode: bool,
-    /// Review F2: test-only escape for the SSRF-safe 200 probe. Production
-    /// lane URLs must resolve to public addresses; integration tests point
-    /// them at loopback tunnel servers and flip this to true. Never set from
-    /// untrusted input.
-    pub probe_allow_loopback: bool,
-    /// Wave D: interval between worker progress probes on a running lane
-    /// sprite (~5 min in production; each probe is a SEPARATE short
-    /// `sprite exec`, never the lane's own harness/gateway session).
-    pub probe_interval: Duration,
-    /// Wave D: exec deadline for one progress probe.
-    pub probe_timeout: Duration,
-    /// Wave D: TEST-ONLY canned probe exec command (the mock sprite runs plain
-    /// `sh -c` commands, so a probe reply can be served deterministically).
-    /// Ignored unless `test_mode` is set; never constructed from untrusted
-    /// input.
-    pub probe_command: Option<String>,
-    /// Wave D: base backoff between slot-exhaustion requeue attempts (grows
-    /// geometrically, capped at 60s).
-    pub slot_requeue_backoff: Duration,
-    /// F26: base backoff between sprite-create rate-limit requeue attempts
-    /// (the platform window is one minute; each attempt waits out a full
-    /// window).
-    pub rate_limit_requeue_backoff: Duration,
-    /// F26: process-wide spacing between sprite creates. 7s keeps even a
-    /// 10-lane burst comfortably under the platform's 10-per-minute org
-    /// rate limit, so normal operation never sees the error.
-    pub sprite_create_spacing: Duration,
     /// Track C: judge self-consistency — how many times the PRIMARY judge
     /// rung independently judges the same validated lane set. Rep 1 keeps
     /// the full ladder (TextOnly fallback); the first rep whose verdict
     /// passes the gate + injection scan is the operative verdict. Every rep
     /// that gates counts toward the persisted agreement rate.
     pub judge_reps: usize,
+    /// Implementer model (config key `model`, from the SQLite settings).
+    pub impl_model: String,
+    /// Validator model (config key `validator_model`) — a DIFFERENT model
+    /// than the implementer: same-model self-review is a rubber stamp.
+    pub validator_model: String,
+    /// Optional mixed judge reps (config key `judge_models`, comma list).
+    /// Saved by the settings panel now; consumed by the judge-consensus
+    /// rewiring in a later step. Empty = the configured judge model only.
+    pub judge_models: Vec<String>,
 }
 
-/// Wave D: global default for concurrent lane sprites (org limit is 10
-/// concurrent running sprites; headroom matters). Env-overridable.
+/// Wave D: global default for concurrent lanes. Env-overridable.
 pub const DEFAULT_MAX_CONCURRENT_LANES: usize = 8;
 
 pub fn max_concurrent_lanes_from_env() -> usize {
@@ -95,10 +79,6 @@ impl PipelineConfig {
     }
 }
 
-/// #34: re-export of the canonical connector id; llm-gateway owns it and
-/// derives the gateway endpoint from the same const.
-pub const DEFAULT_GATEWAY_CONNECTOR_ID: &str = llm_gateway::sprites_gateway::GATEWAY_CONNECTOR_ID;
-
 impl Default for PipelineConfig {
     fn default() -> Self {
         Self {
@@ -111,16 +91,13 @@ impl Default for PipelineConfig {
             retries_per_lane: 1,
             self_heal_attempts: 1,
             data_dir: std::path::PathBuf::from("/data"),
-            gateway_connector_id: DEFAULT_GATEWAY_CONNECTOR_ID.to_owned(),
             test_mode: false,
-            probe_allow_loopback: false,
-            probe_interval: Duration::from_secs(5 * 60),
-            probe_timeout: Duration::from_secs(2 * 60),
-            probe_command: None,
-            slot_requeue_backoff: Duration::from_secs(2),
-            rate_limit_requeue_backoff: Duration::from_secs(60),
-            sprite_create_spacing: Duration::from_secs(7),
             judge_reps: 3,
+            // Defaults until the settings panel writes the SQLite config:
+            // the lab plan's model defaults (flash variants).
+            impl_model: llm_gateway::IMPLEMENTER_MODEL.to_owned(),
+            validator_model: llm_gateway::VALIDATOR_MODEL.to_owned(),
+            judge_models: Vec::new(),
         }
     }
 }

@@ -1,6 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,15 +7,11 @@ use orchestrator::{
     start_run_cases, HarnessMode, PipelineConfig, PipelineCtx, ScreenshotQueue, SlotSemaphore,
     SseHub,
 };
-use sprites_client::mock_cli::MockState;
-use sprites_client::{SpriteClient, SpriteConfig};
 use store::Store;
 
 mod common;
 
 use common::wait_secs;
-
-static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
@@ -87,27 +82,15 @@ async fn test_ctx_with_budget(
     // F34: file-backed unique DB — an idle-reaped in-memory pool reopens an
     // EMPTY database under load ("no such table: runs").
     let store = common::migrated_store_in(dir).await;
-    let sprite = SpriteClient::new(SpriteConfig {
-        cli_path: option_env!("CARGO_BIN_EXE_mock-sprite-cli")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/mock-sprite-cli")
-            }),
-        // Load-tolerant ceiling (F34): under full-suite parallel load a mock
-        // CLI invocation can take minutes of wall time; solo it finishes
-        // in milliseconds. Ceiling only.
-        command_timeout: Duration::from_secs(wait_secs()),
-        ..SpriteConfig::default()
-    });
     let config = PipelineConfig {
         n_lanes: 1,
         max_running_slots: 2,
         test_mode: true,
         data_dir: dir.join("data"),
-        // Load-tolerant ceilings (F34, same class as the F20 pipeline_gates
-        // fix): the mock steps are instant, but under 20-binary parallel load
-        // a 30s/15s deadline fired before output arrived, failing lanes with
-        // "deadline exceeded" and flipping the expected run status.
+        // Load-tolerant ceilings (F34): the local execs are instant, but
+        // under 20-binary parallel load a 30s/15s deadline fired before
+        // output arrived, failing lanes with "deadline exceeded" and
+        // flipping the expected run status.
         impl_deadline: Duration::from_secs(wait_secs()),
         val_deadline: Duration::from_secs(wait_secs()),
         judge_deadline: Duration::from_secs(wait_secs()),
@@ -119,41 +102,15 @@ async fn test_ctx_with_budget(
     let screenshots = ScreenshotQueue::with_data_dir(store.clone(), true, config.data_dir.clone());
     let ctx = Arc::new(PipelineCtx {
         store: store.clone(),
-        sprite,
         machine_llm: None,
         sse: SseHub::new(256),
         screenshots,
         config,
         slots: SlotSemaphore::new(2),
-        harness_cache: Arc::new(orchestrator::harness::HarnessCache::new()),
         hub_registry: None,
         lane_queue: None,
-        create_throttle: Arc::new(orchestrator::SpriteCreateThrottle::disabled()),
     });
     (ctx, store)
-}
-
-fn set_mock_env(state_path: &std::path::Path) {
-    std::env::set_var("MOCK_SPRITE_STATE", state_path);
-    std::env::set_var("MOCK_COLD_START_MS", "0");
-    std::env::set_var("MOCK_CREATE_MS", "0");
-    std::env::set_var("MOCK_EXEC_MS", "0");
-    std::env::set_var("MOCK_ORG_LIMIT_FAILS", "0");
-    std::env::set_var("MOCK_RATE_LIMIT_FAILS", "0");
-    std::env::remove_var("MOCK_FAIL_FIRST_EXEC");
-}
-
-fn clear_mock_env() {
-    for key in [
-        "MOCK_SPRITE_STATE",
-        "MOCK_COLD_START_MS",
-        "MOCK_CREATE_MS",
-        "MOCK_EXEC_MS",
-        "MOCK_ORG_LIMIT_FAILS",
-        "MOCK_RATE_LIMIT_FAILS",
-    ] {
-        std::env::remove_var(key);
-    }
 }
 
 async fn start_case(ctx: &Arc<PipelineCtx>, harness: HarnessMode) -> store::Run {
@@ -161,9 +118,16 @@ async fn start_case(ctx: &Arc<PipelineCtx>, harness: HarnessMode) -> store::Run 
         "label": "arcade",
         "impl_prompt": "Build a 90s arcade game landing page"
     })];
-    start_run_cases(ctx.clone(), "Build a 90s arcade game", cases, harness, None)
-        .await
-        .unwrap()
+    start_run_cases(
+        ctx.clone(),
+        "Build a 90s arcade game",
+        cases,
+        harness,
+        None,
+        None,
+    )
+    .await
+    .unwrap()
 }
 
 async fn wait_terminal(store: &Store, run_id: &str) -> store::Run {
@@ -182,11 +146,15 @@ fn event_count(events: &[store::LaneEvent], kind: &str) -> usize {
     events.iter().filter(|event| event.kind == kind).count()
 }
 
-fn impl_passes(dir: &std::path::Path, run_id: &str) -> usize {
-    let path = dir
-        .join("data/work")
-        .join(run_id)
-        .join("lane-0/impl-history");
+async fn impl_passes(store: &Store, run_id: &str) -> usize {
+    let lane_dir = store
+        .get_lane(run_id, 0)
+        .await
+        .unwrap()
+        .unwrap()
+        .local_path
+        .unwrap_or_default();
+    let path = std::path::PathBuf::from(lane_dir).join("impl-history");
     std::fs::read_to_string(path)
         .unwrap_or_default()
         .lines()
@@ -194,28 +162,9 @@ fn impl_passes(dir: &std::path::Path, run_id: &str) -> usize {
         .count()
 }
 
-fn assert_create_count(state_path: &std::path::Path, expected: usize) {
-    let state: MockState =
-        serde_json::from_str(&std::fs::read_to_string(state_path).unwrap_or_default())
-            .unwrap_or_default();
-    let creates = state
-        .command_log
-        .iter()
-        .filter(|entry| entry.starts_with("create "))
-        .count();
-    assert_eq!(
-        creates, expected,
-        "sprite recreated unexpectedly: {:?}",
-        state.command_log
-    );
-}
-
 #[tokio::test(flavor = "multi_thread")]
-async fn fail_then_pass_runs_one_revision_on_the_same_sprite() {
-    let _env = ENV_LOCK.lock().await;
+async fn fail_then_pass_runs_one_revision_in_the_same_lane_folder() {
     let dir = tempfile::tempdir().unwrap();
-    let state_path = dir.path().join("mock-revision-success.json");
-    set_mock_env(&state_path);
     let (ctx, store) = test_ctx(dir.path()).await;
 
     let harness = HarnessMode::Command {
@@ -259,17 +208,12 @@ async fn fail_then_pass_runs_one_revision_on_the_same_sprite() {
     assert!(events
         .iter()
         .any(|event| event.kind == "revision_done" && event.payload == r#"{"revision":1}"#));
-    assert_eq!(impl_passes(dir.path(), &run.id), 2);
-    assert_create_count(&state_path, 1);
-    clear_mock_env();
+    assert_eq!(impl_passes(&store, &run.id).await, 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn repeated_findings_stop_after_one_revision() {
-    let _env = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    let state_path = dir.path().join("mock-revision-no-progress.json");
-    set_mock_env(&state_path);
     let (ctx, store) = test_ctx(dir.path()).await;
 
     let fails = report(
@@ -297,17 +241,12 @@ async fn repeated_findings_stop_after_one_revision() {
     let events = store.list_lane_events(&run.id, 0).await.unwrap();
     assert_eq!(event_count(&events, "revision_prompt_sent"), 1);
     assert_eq!(event_count(&events, "revision_done"), 1);
-    assert_eq!(impl_passes(dir.path(), &run.id), 2);
-    assert_create_count(&state_path, 1);
-    clear_mock_env();
+    assert_eq!(impl_passes(&store, &run.id).await, 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn distinct_findings_stop_at_two_revisions() {
-    let _env = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    let state_path = dir.path().join("mock-revision-cap.json");
-    set_mock_env(&state_path);
     let (ctx, store) = test_ctx(dir.path()).await;
 
     let harness = HarnessMode::Command {
@@ -341,45 +280,42 @@ async fn distinct_findings_stop_at_two_revisions() {
     assert!(events
         .iter()
         .any(|event| event.kind == "revision_done" && event.payload == r#"{"revision":2}"#));
-    assert_eq!(impl_passes(dir.path(), &run.id), 3);
-    assert_create_count(&state_path, 1);
-    clear_mock_env();
+    assert_eq!(impl_passes(&store, &run.id).await, 3);
 }
 
 /// Track A regression: a tiny lane_total_deadline must stop the review loop
 /// at the budget — the lane exits through the "lane budget exhausted" stop
 /// path (excluded from the judge set) instead of burning MAX_REVISIONS
 /// revision passes. The budget only pre-empts NEW phases, so the first
-/// implementer attempt (checked at ~0ms elapsed) always runs; the mock execs
-/// (MOCK_EXEC_MS=400) then push every later phase past the 800ms budget.
+/// implementer attempt (checked at ~0ms elapsed) always runs; slow local
+/// execs (sleep 0.4 per phase) push every later phase past the 800ms budget.
 #[tokio::test(flavor = "multi_thread")]
 async fn tiny_lane_total_deadline_stops_the_review_loop_at_the_budget() {
-    let _env = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    let state_path = dir.path().join("mock-revision-budget.json");
-    set_mock_env(&state_path);
     // Every mock exec takes ~400ms of wall time: impl + validator together
     // overrun the 800ms lane budget, so the budget fires before any revision
     // pass can start (and only degrades to an earlier stop under load, which
     // the assertions tolerate).
-    std::env::set_var("MOCK_EXEC_MS", "400");
     let (ctx, store) = test_ctx_with_budget(dir.path(), Duration::from_millis(800)).await;
 
     let harness = HarnessMode::Command {
-        impl_command: impl_command(),
+        impl_command: format!("sleep 0.4; {}", impl_command()),
         // Three distinct failing reports: without the budget this is the
         // "after 2 revisions" stop (two full revision passes).
-        val_command: validator_command(&[
-            report(
-                "fail",
-                &["score resets on reload"],
-                &[],
-                40.0,
-                "First defect",
-            ),
-            report("fail", &["dead faq link"], &[], 35.0, "Second defect"),
-            report("fail", &["missing favicon"], &[], 30.0, "Third defect"),
-        ]),
+        val_command: format!(
+            "sleep 0.4; {}",
+            validator_command(&[
+                report(
+                    "fail",
+                    &["score resets on reload"],
+                    &[],
+                    40.0,
+                    "First defect",
+                ),
+                report("fail", &["dead faq link"], &[], 35.0, "Second defect"),
+                report("fail", &["missing favicon"], &[], 30.0, "Third defect"),
+            ])
+        ),
     };
     let run = start_case(&ctx, harness).await;
     let final_run = wait_terminal(&store, &run.id).await;
@@ -406,25 +342,23 @@ async fn tiny_lane_total_deadline_stops_the_review_loop_at_the_budget() {
     // The budget never aborts a phase mid-flight: the first implementer
     // attempt (budget-checked at ~0ms) always completes; at most one
     // validator attempt starts, and no revision pass ever does.
-    assert!(impl_passes(dir.path(), &run.id) <= 1);
-    let val_count = std::fs::read_to_string(
-        dir.path()
-            .join("data/work")
-            .join(&run.id)
-            .join("lane-0/val-count"),
-    )
-    .unwrap_or_default();
+    assert!(impl_passes(&store, &run.id).await <= 1);
+    let lane_dir = store
+        .get_lane(&run.id, 0)
+        .await
+        .unwrap()
+        .unwrap()
+        .local_path
+        .unwrap_or_default();
+    let val_count = std::fs::read_to_string(std::path::PathBuf::from(lane_dir).join("val-count"))
+        .unwrap_or_default();
     let val_attempts: usize = val_count.trim().parse().unwrap_or(0);
     assert!(val_attempts <= 1, "validator attempts: {val_attempts}");
-    clear_mock_env();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn fail_without_affirmative_findings_does_not_revise() {
-    let _env = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    let state_path = dir.path().join("mock-revision-unverifiable.json");
-    set_mock_env(&state_path);
     let (ctx, store) = test_ctx(dir.path()).await;
 
     let harness = HarnessMode::Command {
@@ -452,7 +386,5 @@ async fn fail_without_affirmative_findings_does_not_revise() {
     assert!(events
         .iter()
         .any(|event| event.kind == "log" && event.payload.contains("unverifiable pass")));
-    assert_eq!(impl_passes(dir.path(), &run.id), 1);
-    assert_create_count(&state_path, 1);
-    clear_mock_env();
+    assert_eq!(impl_passes(&store, &run.id).await, 1);
 }

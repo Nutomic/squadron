@@ -66,7 +66,7 @@ async fn gather_validator_evidence_embeds_files_and_http_probe() {
     let hits = Arc::new(Mutex::new(0));
     let url = spawn_tunnel(hits.clone()).await;
 
-    let evidence = gather_validator_evidence(Some(&tarball), &url, true).await;
+    let evidence = gather_validator_evidence(Some(&tarball), Some(&url)).await;
 
     // File list block: real entries, node_modules excluded.
     assert!(
@@ -152,7 +152,7 @@ async fn gather_validator_evidence_embeds_the_core_src_source_files() {
     let tarball = tarball_from_dir(&workdir);
 
     let evidence =
-        gather_validator_evidence(Some(&tarball), "https://203.0.113.1/nope", false).await;
+        gather_validator_evidence(Some(&tarball), Some("https://203.0.113.1/nope")).await;
 
     assert!(
         evidence.contains("<data label=\"file-src/main.ts\">"),
@@ -193,7 +193,7 @@ async fn gather_validator_evidence_truncates_large_sources_with_marker() {
     let tarball = tarball_from_dir(&workdir);
 
     let evidence =
-        gather_validator_evidence(Some(&tarball), "https://203.0.113.1/nope", false).await;
+        gather_validator_evidence(Some(&tarball), Some("https://203.0.113.1/nope")).await;
 
     assert!(
         evidence.contains("<data label=\"file-src/main.ts\">"),
@@ -221,7 +221,7 @@ async fn gather_validator_evidence_reports_unreachable_probe_as_data() {
 
     // Unroutable documentation-range host: resolution/connect fails fast.
     let evidence =
-        gather_validator_evidence(Some(&tarball), "https://203.0.113.1/nope", false).await;
+        gather_validator_evidence(Some(&tarball), Some("https://203.0.113.1/nope")).await;
 
     assert!(
         evidence.contains("<data label=\"http-probe\">"),
@@ -241,7 +241,7 @@ async fn gather_validator_evidence_states_tarball_unavailability_explicitly() {
     let hits = Arc::new(Mutex::new(0));
     let url = spawn_tunnel(hits.clone()).await;
 
-    let evidence = gather_validator_evidence(None, &url, true).await;
+    let evidence = gather_validator_evidence(None, Some(&url)).await;
 
     assert!(
         evidence.contains("source tarball was not collected"),
@@ -284,7 +284,7 @@ async fn gather_validator_evidence_embeds_the_security_probe_block() {
         let _ = axum::serve(listener, app).await;
     });
     let url = format!("http://{addr}/");
-    let evidence = gather_validator_evidence(None, &url, true).await;
+    let evidence = gather_validator_evidence(None, Some(&url)).await;
 
     assert!(
         evidence.contains("<data label=\"security-probe\">"),
@@ -320,7 +320,7 @@ async fn security_probe_block_carries_non_200_statuses_verbatim() {
         let _ = axum::serve(listener, app).await;
     });
     let url = format!("http://{addr}/site");
-    let evidence = gather_validator_evidence(None, &url, true).await;
+    let evidence = gather_validator_evidence(None, Some(&url)).await;
 
     assert!(
         evidence.contains(&format!("GET {url}/opencode.json -> HTTP 404")),

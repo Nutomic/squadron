@@ -245,6 +245,7 @@ mod tests {
             tokei_json: None,
             screenshot_path: None,
             screenshot_state: None,
+            local_path: None,
             console_tail: None,
             cost_usd: None,
             error: None,
@@ -262,6 +263,8 @@ mod tests {
             winner_lane: None,
             total_cost_usd: None,
             finished_at: None,
+            base_run_id: None,
+            chain_id: None,
         }
     }
 

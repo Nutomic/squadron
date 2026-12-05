@@ -7,13 +7,9 @@
 //! hard cap + truncation event, empty-output retries, and the raw-brief
 //! fallback.
 
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-
-// Serialize tests that mutate the shared mock-CLI env vars.
-static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 use axum::extract::{Json as AxumJson, State};
 use axum::http::HeaderMap;
@@ -24,11 +20,8 @@ mod common;
 
 use common::wait_secs;
 use llm_gateway::MachineLlmClient;
-use orchestrator::{
-    HarnessMode, PipelineConfig, PipelineCtx, RunRequest, ScreenshotQueue, SlotSemaphore, SseHub,
-};
+use orchestrator::{HarnessMode, PipelineCtx, RunRequest};
 use serde_json::{json, Value};
-use sprites_client::{SpriteClient, SpriteConfig};
 use store::Store;
 
 fn canned_impl() -> String {
@@ -187,42 +180,11 @@ async fn test_ctx(
     dir: &std::path::Path,
     machine_llm: Option<Arc<MachineLlmClient>>,
 ) -> (Arc<PipelineCtx>, Store) {
-    let store = Store::connect_in_memory().await.unwrap();
-    store.migrate().await.unwrap();
-    let sprite = SpriteClient::new(SpriteConfig {
-        cli_path: option_env!("CARGO_BIN_EXE_mock-sprite-cli")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/mock-sprite-cli")
-            }),
-        command_timeout: Duration::from_secs(10),
-        ..SpriteConfig::default()
-    });
-    let config = PipelineConfig {
-        n_lanes: 3,
-        max_running_slots: 10,
-        retries_per_lane: 0,
-        test_mode: true,
-        data_dir: dir.join("data"),
-        impl_deadline: Duration::from_secs(30),
-        val_deadline: Duration::from_secs(30),
-        judge_deadline: Duration::from_secs(15),
-        ..PipelineConfig::default()
-    };
-    std::fs::create_dir_all(&config.data_dir).unwrap();
-    let screenshots = ScreenshotQueue::with_data_dir(store.clone(), true, config.data_dir.clone());
+    let ctx = common::test_ctx(dir, 3, 0, 30, 30).await;
+    let store = ctx.store.clone();
     let ctx = Arc::new(PipelineCtx {
-        store: store.clone(),
-        sprite,
         machine_llm,
-        sse: SseHub::new(256),
-        screenshots,
-        config,
-        slots: SlotSemaphore::new(10),
-        harness_cache: Arc::new(orchestrator::harness::HarnessCache::new()),
-        hub_registry: None,
-        lane_queue: None,
-        create_throttle: std::sync::Arc::new(orchestrator::SpriteCreateThrottle::disabled()),
+        ..(*ctx).clone()
     });
     (ctx, store)
 }
@@ -255,6 +217,7 @@ async fn start(ctx: Arc<PipelineCtx>, brief: &str) -> store::Run {
             brief: brief.to_owned(),
             n_lanes: 3, // deprecated: decomposition output must decide
             harness: command_harness(),
+            target_dir: None,
         },
     )
     .await
@@ -292,7 +255,6 @@ fn wire_checks(state: &StubState, run_id: &str) {
 /// lanes, each carrying a distinct full implementer prompt.
 #[tokio::test(flavor = "multi_thread")]
 async fn or_alternatives_multiply_into_four_lanes() {
-    let _env = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
     std::env::set_var("MOCK_SPRITE_STATE", dir.path().join("mock-state.json"));
     std::env::set_var("MOCK_COLD_START_MS", "0");
@@ -326,7 +288,6 @@ async fn or_alternatives_multiply_into_four_lanes() {
 /// "5 different colors" -> exactly 5 cases = 5 lanes.
 #[tokio::test(flavor = "multi_thread")]
 async fn explicit_number_brief_creates_five_lanes() {
-    let _env = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
     std::env::set_var("MOCK_SPRITE_STATE", dir.path().join("mock-state.json"));
     std::env::set_var("MOCK_COLD_START_MS", "0");
@@ -351,7 +312,6 @@ async fn explicit_number_brief_creates_five_lanes() {
 /// A plain brief (no "or", no number) -> the 6-case default = 6 lanes.
 #[tokio::test(flavor = "multi_thread")]
 async fn plain_brief_defaults_to_six_lanes() {
-    let _env = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
     std::env::set_var("MOCK_SPRITE_STATE", dir.path().join("mock-state.json"));
     std::env::set_var("MOCK_COLD_START_MS", "0");
@@ -377,7 +337,6 @@ async fn plain_brief_defaults_to_six_lanes() {
 /// truncation is logged as a lane event.
 #[tokio::test(flavor = "multi_thread")]
 async fn twelve_cases_are_capped_at_eight_with_truncation_event() {
-    let _env = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
     std::env::set_var("MOCK_SPRITE_STATE", dir.path().join("mock-state.json"));
     std::env::set_var("MOCK_COLD_START_MS", "0");
@@ -411,7 +370,6 @@ async fn twelve_cases_are_capped_at_eight_with_truncation_event() {
 /// succeeds — the run proceeds with 6 lanes and the retry is logged.
 #[tokio::test(flavor = "multi_thread")]
 async fn empty_output_is_retried_then_succeeds() {
-    let _env = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
     std::env::set_var("MOCK_SPRITE_STATE", dir.path().join("mock-state.json"));
     std::env::set_var("MOCK_COLD_START_MS", "0");
@@ -448,7 +406,6 @@ async fn empty_output_is_retried_then_succeeds() {
 /// lane carrying the raw brief instead of hard-failing the submission.
 #[tokio::test(flavor = "multi_thread")]
 async fn four_empty_outputs_fall_back_to_single_raw_brief_lane() {
-    let _env = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
     std::env::set_var("MOCK_SPRITE_STATE", dir.path().join("mock-state.json"));
     std::env::set_var("MOCK_COLD_START_MS", "0");

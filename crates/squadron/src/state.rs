@@ -3,11 +3,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use orchestrator::{
-    HarnessMode, LaneQueue, PipelineConfig, PipelineCtx, RunRequest, ScreenshotQueue,
-    SlotSemaphore, SpriteCreateThrottle, SseHub,
+    AgentMode, LaneQueue, PipelineConfig, PipelineCtx, RunRequest, ScreenshotQueue, SlotSemaphore,
+    SseHub,
 };
 use serde_json::Value;
-use sprites_client::SpriteClient;
 use store::{Run, Store};
 use tokio::sync::RwLock;
 
@@ -16,32 +15,28 @@ use crate::ratelimit::{RunLimiter, RunLimits};
 #[derive(Clone)]
 pub struct AppState {
     pub store: Store,
-    pub sprite: SpriteClient,
-    pub machine_llm: Option<Arc<llm_gateway::MachineLlmClient>>,
     pub screenshots: ScreenshotQueue,
     pub config: PipelineConfig,
     pub slots: SlotSemaphore,
     /// Wave D: the process-wide FIFO lane-slot queue; queued runs are
     /// promoted as global lane slots free.
     pub lane_queue: Arc<LaneQueue>,
-    /// F26: the process-wide sprite-create throttle (shared across all runs
-    /// and lanes; one create per `sprite_create_spacing`).
-    pub create_throttle: Arc<SpriteCreateThrottle>,
     pub hubs: Arc<RwLock<HashMap<String, SseHub>>>,
     pub fixtures: bool,
     pub static_dir: PathBuf,
     pub launch_pipeline: bool,
-    /// F24: the harness used by the case-driven entries (`start_pipeline_cases`
-    /// and the startup queued-run pickup). Always the real harness in
-    /// production; overridable for tests (the harness mode is not persisted,
-    /// so a picked-up run can only resume with the state's own harness).
-    pub pipeline_harness: HarnessMode,
+    /// F24: the agent mode used by the case-driven entries
+    /// (`start_pipeline_cases` and the startup queued-run pickup). Always the
+    /// real mode in production; overridable for tests (the mode is not
+    /// persisted, so a picked-up run can only resume with the state's own
+    /// mode).
+    pub pipeline_harness: AgentMode,
     /// Review F3: bounded anonymous run creation (per-IP + process caps).
     pub limiter: RunLimiter,
 }
 
 impl AppState {
-    pub fn new(store: Store, sprite: SpriteClient, config: PipelineConfig) -> Self {
+    pub fn new(store: Store, config: PipelineConfig) -> Self {
         // The screenshot queue shares the hub registry so thumbnail state
         // changes broadcast to live SSE subscribers (audit R3 finding 3).
         let hubs: Arc<RwLock<HashMap<String, SseHub>>> = Arc::new(RwLock::new(HashMap::new()));
@@ -50,28 +45,18 @@ impl AppState {
             config.test_mode,
             config.data_dir.clone(),
             Some(hubs.clone()),
-        )
-        // F37: capture-integrity gate wiring — the queue probes the lane's
-        // public URL before capturing and can run the bounded lazy-revive
-        // path (detached restart of the stored run_command) when it is dead.
-        .with_revive(sprite.clone(), config.probe_allow_loopback);
+        );
         let slots = SlotSemaphore::new(config.max_running_slots);
         let lane_queue = Arc::new(LaneQueue::new());
         orchestrator::queue::spawn_dispatcher(lane_queue.clone());
-        let create_throttle = Arc::new(SpriteCreateThrottle::new(config.sprite_create_spacing));
-        // F24: the case-driven entries default to the state's real harness.
-        let pipeline_harness = HarnessMode::Real {
-            gateway_connector_id: config.gateway_connector_id.clone(),
-        };
+        // F24: the case-driven entries default to the state's real agent mode.
+        let pipeline_harness = AgentMode::Real;
         Self {
             store,
-            sprite,
-            machine_llm: None,
             screenshots,
             config,
             slots,
             lane_queue,
-            create_throttle,
             hubs,
             fixtures: false,
             static_dir: crate::static_dir(),
@@ -81,9 +66,28 @@ impl AppState {
         }
     }
 
-    pub fn with_machine_llm(mut self, llm: llm_gateway::MachineLlmClient) -> Self {
-        self.machine_llm = Some(Arc::new(llm));
-        self
+    /// The machine LLM client built from the SQLite config (base_url +
+    /// api_key). Reading config in the app replaces the old env/secret
+    /// lookups; None in dev/test without config — the judge then falls back
+    /// to the deterministic verdict.
+    pub async fn machine_llm(&self) -> Option<Arc<llm_gateway::MachineLlmClient>> {
+        let base_url = self
+            .store
+            .get_config("base_url")
+            .await
+            .ok()
+            .flatten()
+            .filter(|v| !v.trim().is_empty())?;
+        let api_key = self
+            .store
+            .get_config("api_key")
+            .await
+            .ok()
+            .flatten()
+            .filter(|v| !v.trim().is_empty())?;
+        Some(Arc::new(llm_gateway::MachineLlmClient::new(
+            api_key, base_url,
+        )))
     }
 
     pub fn with_fixtures(mut self, fixtures: bool) -> Self {
@@ -101,35 +105,16 @@ impl AppState {
         self
     }
 
-    /// TEST-ONLY harness override for the case-driven entries (the confirm
-    /// path and the queued-run pickup always run the real harness in
+    /// TEST-ONLY agent-mode override for the case-driven entries (the confirm
+    /// path and the queued-run pickup always run the real mode in
     /// production). Never constructed from untrusted input.
-    pub fn with_pipeline_harness(mut self, harness: HarnessMode) -> Self {
+    pub fn with_pipeline_harness(mut self, harness: AgentMode) -> Self {
         self.pipeline_harness = harness;
         self
     }
 
-    pub fn real_harness(&self) -> HarnessMode {
-        HarnessMode::Real {
-            gateway_connector_id: self.config.gateway_connector_id.clone(),
-        }
-    }
-
-    /// R2 finding 1: construct the machine judge client when OPENCODE_KEY is
-    /// set. Without the key, log a clear warning and keep the deterministic
-    /// fallback judge (dev/test only); production must never fabricate
-    /// verdicts, so it requires the key.
-    pub fn machine_llm_from_env() -> Option<llm_gateway::MachineLlmClient> {
-        match llm_gateway::MachineLlmClient::from_env() {
-            Ok(llm) => Some(llm),
-            Err(_) => {
-                tracing::warn!(
-                    "OPENCODE_KEY not set; judge will use the deterministic fallback (dev/test only). \
-                     Set OPENCODE_KEY to enable the real machine judge."
-                );
-                None
-            }
-        }
+    pub fn real_harness(&self) -> AgentMode {
+        AgentMode::Real
     }
 
     pub async fn get_hub(&self, run_id: &str) -> Option<SseHub> {
@@ -140,19 +125,21 @@ impl AppState {
         &self,
         brief: String,
         n_lanes: usize,
-        harness: HarnessMode,
+        harness: AgentMode,
+        target_dir: Option<PathBuf>,
     ) -> Result<Run, String> {
         PipelineConfig::validate_n(n_lanes)?;
         if !self.launch_pipeline {
             return self.create_queued_run(&brief, n_lanes).await;
         }
-        let ctx = self.build_ctx();
+        let ctx = self.build_ctx().await;
         orchestrator::start_run(
             ctx,
             RunRequest {
                 brief,
                 n_lanes,
                 harness,
+                target_dir,
             },
         )
         .await
@@ -169,19 +156,22 @@ impl AppState {
         &self,
         brief: String,
         cases: Vec<Value>,
+        target_dir: Option<PathBuf>,
     ) -> Result<Run, String> {
         let harness = self.pipeline_harness.clone();
-        self.start_pipeline_cases_with_harness(brief, cases, harness)
+        self.start_pipeline_cases_with_harness(brief, cases, harness, target_dir)
             .await
     }
 
-    /// TEST-ONLY harness override for `start_pipeline_cases` (the web confirm
-    /// always uses the real harness). Never constructed from untrusted input.
+    /// TEST-ONLY agent-mode override for `start_pipeline_cases` (the web
+    /// confirm always uses the real mode). Never constructed from untrusted
+    /// input.
     pub async fn start_pipeline_cases_with_harness(
         &self,
         brief: String,
         cases: Vec<Value>,
-        harness: HarnessMode,
+        harness: AgentMode,
+        target_dir: Option<PathBuf>,
     ) -> Result<Run, String> {
         if cases.is_empty() {
             return Err("at least one case is required".to_owned());
@@ -189,27 +179,55 @@ impl AppState {
         if !self.launch_pipeline {
             return self.create_queued_run_from_cases(&brief, &cases).await;
         }
-        let ctx = self.build_ctx();
-        orchestrator::start_run_cases(ctx, &brief, cases, harness, None).await
+        let ctx = self.build_ctx().await;
+        orchestrator::start_run_cases(ctx, &brief, cases, harness, target_dir, None).await
     }
 
     /// Shared per-run pipeline context: a fresh SSE hub (registered under the
-    /// run id by the pipeline), shared store/sprite/slots/screenshots/queue.
-    fn build_ctx(&self) -> Arc<PipelineCtx> {
+    /// run id by the pipeline), shared store/LLM/slots/screenshots/queue. The
+    /// machine LLM and the model selection are built fresh from the SQLite
+    /// config so a settings save applies to the next run without a restart.
+    async fn build_ctx(&self) -> Arc<PipelineCtx> {
         let hub = SseHub::new(256);
         Arc::new(PipelineCtx {
             store: self.store.clone(),
-            sprite: self.sprite.clone(),
-            machine_llm: self.machine_llm.clone(),
+            machine_llm: self.machine_llm().await,
             sse: hub,
             screenshots: self.screenshots.clone(),
-            config: self.config.clone(),
+            config: self.effective_config().await,
             slots: self.slots.clone(),
-            harness_cache: std::sync::Arc::new(orchestrator::harness::HarnessCache::new()),
             hub_registry: Some(self.hubs.clone()),
             lane_queue: Some(self.lane_queue.clone()),
-            create_throttle: self.create_throttle.clone(),
         })
+    }
+
+    /// The state's pipeline config with the SQLite config keys applied:
+    /// `model` (implementer), `validator_model`, `judge_models` (comma list).
+    /// Reading the models here replaces the old hardcoded/env lookups; unset
+    /// keys keep the config defaults (the lab's flash variants).
+    async fn effective_config(&self) -> PipelineConfig {
+        let mut config = self.config.clone();
+        if let Ok(all) = self.store.get_all_config().await {
+            let clean = |key: &str| -> Option<String> {
+                all.get(key)
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+            };
+            if let Some(model) = clean("model") {
+                config.impl_model = model;
+            }
+            if let Some(model) = clean("validator_model") {
+                config.validator_model = model;
+            }
+            if let Some(list) = clean("judge_models") {
+                config.judge_models = list
+                    .split(',')
+                    .map(|m| m.trim().to_owned())
+                    .filter(|m| !m.is_empty())
+                    .collect();
+            }
+        }
+        config
     }
 
     /// F24: crash-safe queue pickup. `LaneQueue` is in-memory, so runs left in
@@ -253,7 +271,7 @@ impl AppState {
                 );
                 continue;
             }
-            let ctx = self.build_ctx();
+            let ctx = self.build_ctx().await;
             if let Some(reg) = &ctx.hub_registry {
                 reg.write().await.insert(run.id.clone(), ctx.sse.clone());
             }
@@ -262,6 +280,7 @@ impl AppState {
                 run_id: run.id.clone(),
                 lanes: lanes.len(),
                 harness: self.pipeline_harness.clone(),
+                target_dir: None,
                 decompose_cost: None,
             });
             tracing::info!(
@@ -313,26 +332,5 @@ impl AppState {
                 .map_err(|e| e.to_string())?;
         }
         Ok(run)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    static ENV_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
-        std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
-
-    /// R2 finding 1: the machine judge is only constructed when OPENCODE_KEY is
-    /// present; without it the deterministic fallback stays in place.
-    #[test]
-    fn machine_llm_from_env_requires_opencode_key() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::remove_var("OPENCODE_KEY");
-        assert!(AppState::machine_llm_from_env().is_none());
-        std::env::set_var("OPENCODE_KEY", "test-only-key");
-        assert!(AppState::machine_llm_from_env().is_some());
-        std::env::remove_var("OPENCODE_KEY");
-        assert!(AppState::machine_llm_from_env().is_none());
     }
 }

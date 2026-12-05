@@ -8,11 +8,9 @@ use axum::extract::Json;
 use axum::http::HeaderMap;
 use axum::routing::post;
 use axum::Router;
-use llm_gateway::sprites_gateway::{gateway_endpoint, GATEWAY_CONNECTOR_ID, SESSION_HEADER};
 use llm_gateway::{
-    lane_model, machine_session_id, parse_allowance, ChatMessage, ChatRequest, ContentPart,
-    LlmError, MachineLlmClient, MessageContent, SpriteRecipe, DIVERSITY_MODEL, JUDGE_MODEL,
-    USER_AGENT,
+    machine_session_id, parse_allowance, ChatMessage, ChatRequest, ContentPart, LlmError,
+    MachineLlmClient, MessageContent, DIVERSITY_MODEL, JUDGE_MODEL, SESSION_HEADER, USER_AGENT,
 };
 use serde_json::{json, Value};
 
@@ -190,41 +188,6 @@ async fn machine_client_without_session_omits_the_header() {
 }
 
 #[tokio::test]
-async fn sprite_recipe_uses_gateway_headers_without_auth() {
-    assert_eq!(
-        gateway_endpoint(),
-        "https://api.sprites.dev/v1/gateway/custom_api/sanCSEiLn9Np-G_Y5q2jKA/chat/completions"
-    );
-    assert_eq!(GATEWAY_CONNECTOR_ID, "sanCSEiLn9Np-G_Y5q2jKA");
-    assert_eq!(JUDGE_MODEL, "glm-5.3-flash");
-    assert_eq!(lane_model(0), "glm-5.3-flash");
-    assert_eq!(lane_model(1), "glm-5.3-flash"); // pinned: no per-lane alternation
-    let recipe = SpriteRecipe::for_model("lane-7", lane_model(0));
-    assert_eq!(recipe.session_id(), "squadron-lane-7");
-    let headers = recipe.headers();
-    assert!(headers
-        .iter()
-        .any(|(k, v)| k == "user-agent" && v == USER_AGENT));
-    assert!(headers
-        .iter()
-        .any(|(k, v)| k == SESSION_HEADER && v == "squadron-lane-7"));
-    assert!(!headers
-        .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("authorization")));
-
-    let recipe = recipe.with_endpoint("https://example.invalid/chat/completions");
-    let curl = recipe
-        .curl_command(&recipe.build("system", "user"))
-        .unwrap();
-    assert!(curl.contains("example.invalid"));
-    assert!(curl.contains(SESSION_HEADER));
-    assert!(!curl.to_ascii_lowercase().contains("authorization"));
-    // F17: the HTTP status lands on the last stdout line so the harness
-    // curl-loop can classify transient (5xx/429/408) vs permanent (4xx).
-    assert!(curl.contains("-w '\\n%{http_code}'"), "curl: {curl}");
-}
-
-#[tokio::test]
 async fn transient_http_failure_is_retried_once() {
     let capture = Capture::default();
     let seen = capture.clone();
@@ -324,8 +287,17 @@ async fn timeout_is_retried_then_reported() {
 }
 
 #[tokio::test]
-async fn works_against_shared_mock_http_stub() {
-    let port = serve(sprites_client::mock_http::router()).await;
+async fn works_against_a_plain_openai_compatible_stub() {
+    let router = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            Json(json!({
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "{\"ok\":true}"}, "finish_reason": "stop"}],
+                "usage": {"opencode": {"allowance": 0.0123}}
+            }))
+        }),
+    );
+    let port = serve(router).await;
     let client = MachineLlmClient::new(
         "test-key",
         format!("http://127.0.0.1:{port}/v1/chat/completions"),
