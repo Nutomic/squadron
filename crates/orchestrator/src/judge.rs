@@ -153,7 +153,9 @@ pub struct JudgeRepsOutcome {
 /// rep is not a fallback, it is simply not counted. Each rep independently
 /// passes the JSON-schema gate + injection scan inside `judge_once`, and each
 /// rep reuses the ladder's per-attempt deadline sizing (`deadline / 2`), so a
-/// rep can never exceed the existing judge deadline.
+/// rep can never exceed the existing judge deadline. The whole rep loop is
+/// additionally bounded by one overall `judge_deadline` (rep 0 may burn the
+/// full ladder budget; without the overall bound later reps could double it).
 #[allow(clippy::too_many_arguments)] // mirrors run_judge_ladder's shape
 pub async fn run_judge_reps(
     client: &MachineLlmClient,
@@ -192,50 +194,64 @@ pub async fn run_judge_reps(
         with_images: true,
     };
     let mut costs: Vec<f64> = Vec::new();
-    for rep in 0..reps {
-        outcome.attempted_reps += 1;
-        let result = if rep == 0 {
-            run_judge_ladder(
-                client, session, brief, reports, extracts, images, contexts, deadline,
-            )
-            .await
-        } else {
-            let call = judge_once(client, session, &prompt, reports, images, &opts, &primary);
-            timeout_at(Instant::now() + deadline / 2, call)
+    // F38: the WHOLE rep loop is bounded by one overall `judge_deadline`.
+    // Without it the loop could spend rep 0's full ladder deadline plus
+    // `deadline / 2` per later rep — up to 2× the deadline for the default
+    // 3 reps. A timeout cuts the loop mid-rep (cancellation-safe: results
+    // from already-gated reps stay recorded); whatever gated before the cut
+    // still counts, and the overall timeout surfaces through `last_error`
+    // exactly like the per-attempt ladder timeouts do.
+    let timed_out = timeout(deadline, async {
+        for rep in 0..reps {
+            outcome.attempted_reps += 1;
+            let result = if rep == 0 {
+                run_judge_ladder(
+                    client, session, brief, reports, extracts, images, contexts, deadline,
+                )
                 .await
-                .map_err(|_| {
-                    format!(
-                        "judge: {} deadline exceeded",
-                        JudgeRung::PrimaryWithImages.label()
-                    )
-                })
-                .flatten()
-                .and_then(|(output, cost_usd)| {
-                    Ok(JudgeVerdict {
-                        output,
-                        cost_usd,
-                        rung: JudgeRung::PrimaryWithImages,
+            } else {
+                let call = judge_once(client, session, &prompt, reports, images, &opts, &primary);
+                timeout_at(Instant::now() + deadline / 2, call)
+                    .await
+                    .map_err(|_| {
+                        format!(
+                            "judge: {} deadline exceeded",
+                            JudgeRung::PrimaryWithImages.label()
+                        )
                     })
-                })
-        };
-        match result {
-            Ok(verdict) => {
-                outcome.rep_winners.push(Some(verdict.output.winner as i64));
-                if let Some(cost) = verdict.cost_usd {
-                    costs.push(cost);
+                    .flatten()
+                    .and_then(|(output, cost_usd)| {
+                        Ok(JudgeVerdict {
+                            output,
+                            cost_usd,
+                            rung: JudgeRung::PrimaryWithImages,
+                        })
+                    })
+            };
+            match result {
+                Ok(verdict) => {
+                    outcome.rep_winners.push(Some(verdict.output.winner as i64));
+                    if let Some(cost) = verdict.cost_usd {
+                        costs.push(cost);
+                    }
+                    if outcome.operative.is_none() {
+                        outcome.operative = Some(verdict);
+                    }
                 }
-                if outcome.operative.is_none() {
-                    outcome.operative = Some(verdict);
-                }
+                Err(e) => outcome.last_error = Some(e),
             }
-            Err(e) => outcome.last_error = Some(e),
         }
+        outcome.total_cost_usd = if costs.is_empty() {
+            None
+        } else {
+            Some(costs.iter().sum())
+        };
+    })
+    .await
+    .is_err();
+    if timed_out {
+        outcome.last_error = Some("judge: deadline exceeded".to_owned());
     }
-    outcome.total_cost_usd = if costs.is_empty() {
-        None
-    } else {
-        Some(costs.iter().sum())
-    };
     outcome
 }
 

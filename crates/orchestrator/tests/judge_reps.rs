@@ -35,6 +35,10 @@ enum Failure {
     /// The primary judge rung answers 400 for every call except the very
     /// first — rep 1 gates, later reps must not count.
     PrimaryAfterFirst,
+    /// The first judge call answers 400 immediately (rep 0 fails fast); every
+    /// later call never answers — used to prove the whole rep loop is bounded
+    /// by one overall judge deadline.
+    FirstFastThenHang,
 }
 
 #[derive(Default)]
@@ -94,7 +98,13 @@ fn router(state: Arc<StubState>, failure: Failure) -> Router {
                     Failure::PrimaryAfterFirst => {
                         model == JUDGE_MODEL && judge_call_n > 1
                     }
+                    Failure::FirstFastThenHang => judge_call_n == 1,
                 };
+                if matches!(failure, Failure::FirstFastThenHang) && !reject {
+                    // Never answer: the per-attempt timeout (and the overall
+                    // rep-loop deadline under test) must cut it off.
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
                 if reject {
                     return (
                         StatusCode::BAD_REQUEST,
@@ -360,6 +370,53 @@ async fn one_gated_rep_suffices_and_failed_reps_do_not_count() {
         Some("Case 0 wins. Well built."),
         "rep 1's verdict is the operative one"
     );
+}
+
+/// F38: the whole rep loop is bounded by ONE overall judge deadline. Rep 0
+/// fails fast; reps 1.. hang forever. Without the overall bound the loop
+/// would spend rep 0's ladder budget plus `deadline / 2` per hanging rep;
+/// with it, no rep beyond the first hanging one is ever attempted and the
+/// wall time stays within a single deadline (plus settle margin).
+#[tokio::test(flavor = "multi_thread")]
+async fn overall_deadline_bounds_the_rep_loop() {
+    let _env = ENV_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    env_setup(dir.path());
+    let (endpoint, stub) = spawn_stub(Failure::FirstFastThenHang).await;
+    let mut ctx = test_ctx(dir.path(), &endpoint, 3).await;
+    Arc::get_mut(&mut ctx).unwrap().config.judge_deadline = Duration::from_secs(3);
+    let store = ctx.store.clone();
+    let started = std::time::Instant::now();
+    let run = start(ctx).await;
+    let final_run = wait_run(&store, &run.id).await;
+    let elapsed = started.elapsed();
+
+    // Rep 0's primary rung answered 400 and its text rung hung until the
+    // per-rung timeout; rep 1 hung; the overall deadline cut the loop —
+    // rep 2 was never attempted (3 calls, not 4).
+    let calls = judge_calls(&stub);
+    assert_eq!(
+        calls.len(),
+        3,
+        "rep 0 burned both rungs, rep 1 hung, rep 2 never started: {calls:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "rep loop must fit in ONE judge deadline (+ settle margin), took {elapsed:?}"
+    );
+    assert_eq!(final_run.status, "judged");
+    assert_rung(&store, &final_run, "deterministic_fallback").await;
+    assert_eq!(
+        final_run.judge_verdict.as_deref(),
+        Some("Winner selected by fallback. Criteria met."),
+        "overall timeout degrades exactly like the judge-timeout path"
+    );
+    let verdicts = store
+        .get_run_judge_verdicts(&run.id)
+        .await
+        .unwrap()
+        .unwrap_or_default();
+    assert_eq!(verdicts, "[]", "no rep gated -> no verdict entries");
 }
 
 /// `judge_reps = 1` restores the single-shot ladder behavior exactly.
