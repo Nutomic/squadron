@@ -77,6 +77,13 @@ fn validator_command(reports: &[String]) -> String {
 }
 
 async fn test_ctx(dir: &std::path::Path) -> (Arc<PipelineCtx>, Store) {
+    test_ctx_with_budget(dir, Duration::from_secs(3600)).await
+}
+
+async fn test_ctx_with_budget(
+    dir: &std::path::Path,
+    lane_total_deadline: Duration,
+) -> (Arc<PipelineCtx>, Store) {
     // F34: file-backed unique DB — an idle-reaped in-memory pool reopens an
     // EMPTY database under load ("no such table: runs").
     let store = common::migrated_store_in(dir).await;
@@ -104,6 +111,7 @@ async fn test_ctx(dir: &std::path::Path) -> (Arc<PipelineCtx>, Store) {
         impl_deadline: Duration::from_secs(wait_secs()),
         val_deadline: Duration::from_secs(wait_secs()),
         judge_deadline: Duration::from_secs(wait_secs()),
+        lane_total_deadline,
         retries_per_lane: 0,
         ..PipelineConfig::default()
     };
@@ -335,6 +343,79 @@ async fn distinct_findings_stop_at_two_revisions() {
         .any(|event| event.kind == "revision_done" && event.payload == r#"{"revision":2}"#));
     assert_eq!(impl_passes(dir.path(), &run.id), 3);
     assert_create_count(&state_path, 1);
+    clear_mock_env();
+}
+
+/// Track A regression: a tiny lane_total_deadline must stop the review loop
+/// at the budget — the lane exits through the "lane budget exhausted" stop
+/// path (excluded from the judge set) instead of burning MAX_REVISIONS
+/// revision passes. The budget only pre-empts NEW phases, so the first
+/// implementer attempt (checked at ~0ms elapsed) always runs; the mock execs
+/// (MOCK_EXEC_MS=400) then push every later phase past the 800ms budget.
+#[tokio::test(flavor = "multi_thread")]
+async fn tiny_lane_total_deadline_stops_the_review_loop_at_the_budget() {
+    let _env = ENV_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("mock-revision-budget.json");
+    set_mock_env(&state_path);
+    // Every mock exec takes ~400ms of wall time: impl + validator together
+    // overrun the 800ms lane budget, so the budget fires before any revision
+    // pass can start (and only degrades to an earlier stop under load, which
+    // the assertions tolerate).
+    std::env::set_var("MOCK_EXEC_MS", "400");
+    let (ctx, store) = test_ctx_with_budget(dir.path(), Duration::from_millis(800)).await;
+
+    let harness = HarnessMode::Command {
+        impl_command: impl_command(),
+        // Three distinct failing reports: without the budget this is the
+        // "after 2 revisions" stop (two full revision passes).
+        val_command: validator_command(&[
+            report(
+                "fail",
+                &["score resets on reload"],
+                &[],
+                40.0,
+                "First defect",
+            ),
+            report("fail", &["dead faq link"], &[], 35.0, "Second defect"),
+            report("fail", &["missing favicon"], &[], 30.0, "Third defect"),
+        ]),
+    };
+    let run = start_case(&ctx, harness).await;
+    let final_run = wait_terminal(&store, &run.id).await;
+    assert_eq!(final_run.status, "failed");
+
+    let lane = store.get_lane(&run.id, 0).await.unwrap().unwrap();
+    assert_eq!(lane.state, "failed");
+    assert_eq!(lane.revisions, 0);
+    let error = lane.error.unwrap_or_default();
+    assert!(
+        error.contains("lane budget exhausted"),
+        "error must name the budget stop, got: {error}"
+    );
+    assert!(
+        !error.contains("after 2 revisions") && !error.contains("no progress"),
+        "the lane must stop at the budget, not at the review-loop caps: {error}"
+    );
+    let events = store.list_lane_events(&run.id, 0).await.unwrap();
+    assert_eq!(event_count(&events, "revision_prompt_sent"), 0);
+    assert_eq!(event_count(&events, "revision_done"), 0);
+    assert!(events
+        .iter()
+        .any(|event| event.kind == "log" && event.payload.contains("lane budget exhausted")));
+    // The budget never aborts a phase mid-flight: the first implementer
+    // attempt (budget-checked at ~0ms) always completes; at most one
+    // validator attempt starts, and no revision pass ever does.
+    assert!(impl_passes(dir.path(), &run.id) <= 1);
+    let val_count = std::fs::read_to_string(
+        dir.path()
+            .join("data/work")
+            .join(&run.id)
+            .join("lane-0/val-count"),
+    )
+    .unwrap_or_default();
+    let val_attempts: usize = val_count.trim().parse().unwrap_or(0);
+    assert!(val_attempts <= 1, "validator attempts: {val_attempts}");
     clear_mock_env();
 }
 

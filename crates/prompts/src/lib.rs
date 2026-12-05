@@ -10,9 +10,9 @@ pub use preamble::{
 };
 pub use roles::{
     decompose_prompt, diversity_prompt, impl_prompt_with_constraints, implementer_case_prompt,
-    implementer_prompt, judge_prompt, planning_first_rule, revision_prompt,
-    revision_prompt_from_report, revision_prompt_with_plan, validator_prompt, Prompt,
-    CASE_CONSTRAINTS_LINE, IMPLEMENTER_SITE_CONSTRAINTS, REVISION_INSTRUCTIONS,
+    implementer_prompt, judge_prompt, planning_first_rule, retry_prompt, revision_prompt,
+    revision_prompt_from_report, revision_prompt_with_plan, validator_prompt, Prompt, RetryFailure,
+    CASE_CONSTRAINTS_LINE, IMPLEMENTER_SITE_CONSTRAINTS, RETRY_INSTRUCTIONS, REVISION_INSTRUCTIONS,
 };
 pub use schema::{
     findings_repeat, gate, gate_and_scan_injections, gate_with_options, injection_markers, parse,

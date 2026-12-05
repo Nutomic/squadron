@@ -53,6 +53,7 @@ impl LaneState {
                 | (Done, Failed)
                 | (Revising, Running)
                 | (Revising, Failed)
+                | (Failed, Creating) // Track B: self-heal re-run on a fresh sprite
                 | (Validated, Judged)
         )
     }

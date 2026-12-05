@@ -13,6 +13,7 @@ macro_rules! lane_from_query_row {
             impl_url: $row.impl_url,
             state: $row.state,
             revisions: $row.revisions,
+            self_heal_attempts: $row.self_heal_attempts,
             impl_model: $row.impl_model,
             impl_summary: $row.impl_summary,
             impl_files: $row.impl_files,
@@ -273,7 +274,7 @@ impl Store {
 
     pub async fn get_lane(&self, run_id: &str, idx: i64) -> Result<Option<Lane>, StoreError> {
         let row = sqlx::query!(
-            "SELECT run_id, idx, variant_json, sprite_name, impl_url, state, revisions, impl_model, impl_summary, impl_files, impl_started_at, impl_deadline, val_model, val_verdict, val_summary, val_quality, val_started_at, val_deadline, val_report_json, tarball_path, tokei_json, screenshot_path, screenshot_state, console_tail, cost_usd, error FROM lanes WHERE run_id = ? AND idx = ?",
+            "SELECT run_id, idx, variant_json, sprite_name, impl_url, state, revisions, self_heal_attempts, impl_model, impl_summary, impl_files, impl_started_at, impl_deadline, val_model, val_verdict, val_summary, val_quality, val_started_at, val_deadline, val_report_json, tarball_path, tokei_json, screenshot_path, screenshot_state, console_tail, cost_usd, error FROM lanes WHERE run_id = ? AND idx = ?",
             run_id,
             idx
         )
@@ -284,7 +285,7 @@ impl Store {
 
     pub async fn list_lanes(&self, run_id: &str) -> Result<Vec<Lane>, StoreError> {
         let rows = sqlx::query!(
-            "SELECT run_id, idx, variant_json, sprite_name, impl_url, state, revisions, impl_model, impl_summary, impl_files, impl_started_at, impl_deadline, val_model, val_verdict, val_summary, val_quality, val_started_at, val_deadline, val_report_json, tarball_path, tokei_json, screenshot_path, screenshot_state, console_tail, cost_usd, error FROM lanes WHERE run_id = ? ORDER BY idx ASC",
+            "SELECT run_id, idx, variant_json, sprite_name, impl_url, state, revisions, self_heal_attempts, impl_model, impl_summary, impl_files, impl_started_at, impl_deadline, val_model, val_verdict, val_summary, val_quality, val_started_at, val_deadline, val_report_json, tarball_path, tokei_json, screenshot_path, screenshot_state, console_tail, cost_usd, error FROM lanes WHERE run_id = ? ORDER BY idx ASC",
             run_id
         )
         .fetch_all(&self.pool)
@@ -504,6 +505,26 @@ impl Store {
                 .bind(idx)
                 .execute(&self.pool)
                 .await?;
+        ensure_lane(result.rows_affected(), run_id, idx)
+    }
+
+    /// Track B (self-heal): count a self-heal re-run — the pipeline increments
+    /// once per fresh-sprite recovery attempt (the column defaults to 0; the
+    /// migration is `20261204000000_lanes_self_heal.sql`). Runtime query on
+    /// purpose (no offline-cache entry needed; same pattern as
+    /// `increment_lane_revisions`).
+    pub async fn increment_lane_self_heals(
+        &self,
+        run_id: &str,
+        idx: i64,
+    ) -> Result<(), StoreError> {
+        let result = sqlx::query(
+            "UPDATE lanes SET self_heal_attempts = self_heal_attempts + 1 WHERE run_id = ? AND idx = ?",
+        )
+        .bind(run_id)
+        .bind(idx)
+        .execute(&self.pool)
+        .await?;
         ensure_lane(result.rows_affected(), run_id, idx)
     }
 

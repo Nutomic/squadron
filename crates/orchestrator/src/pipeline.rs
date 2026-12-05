@@ -29,6 +29,137 @@ use crate::sse::SseHub;
 
 const MAX_REVISIONS: i64 = 2;
 
+/// Track B: how one lane cycle (implementer phase -> validator/review loop)
+/// ended. The classification decides whether a self-heal re-run is allowed:
+/// only `HardFail` (infra/harness crashes after the retry budgets) is; the
+/// wall-clock budget stop and the review-loop quality stops are terminal.
+#[derive(Debug, Clone)]
+enum LaneStop {
+    /// Track A: the lane-total wall-clock budget ran out (terminal bookkeeping
+    /// already done in `stop_lane_budget`). Never self-healed — the budget is
+    /// global wall clock, a fresh sprite cannot buy more.
+    BudgetExhausted,
+    /// Review-loop stop: "no progress, repeated findings" or the revision cap.
+    /// A quality verdict about the work, not an infra failure — never
+    /// self-healed.
+    ReviewLoopStop(String),
+    /// Hard infrastructure/harness failure after the retry budgets:
+    /// implementer budget exhausted, harness failure, sprite loss, validator
+    /// crash. Self-healable (fresh sprite + failure context re-run).
+    HardFail(String),
+    /// Platform resource limit on spawn (sprite-create rate limit, slot
+    /// exhaustion) after the requeue budget: a fresh sprite hits the same
+    /// platform-wide limit, so a self-heal re-run cannot help — and would
+    /// double the requeue traffic against other lanes. Never self-healed.
+    SpawnLimit(String),
+}
+
+impl LaneStop {
+    fn error(&self) -> String {
+        match self {
+            Self::BudgetExhausted => "lane budget exhausted".to_owned(),
+            Self::ReviewLoopStop(e) | Self::HardFail(e) | Self::SpawnLimit(e) => e.clone(),
+        }
+    }
+}
+
+/// Store/transition errors (lane missing, DB failure) are hard failures:
+/// `?` on a `Result<_, String>` inside a lane cycle lands here.
+impl From<String> for LaneStop {
+    fn from(e: String) -> Self {
+        Self::HardFail(e)
+    }
+}
+
+/// Track B: the failure context injected into the self-heal re-run of the
+/// implementer phase — pure DATA (sanitized error, bounded lane-events tail,
+/// validator findings when a report exists), packaged by `prompts::retry_prompt`.
+#[derive(Debug, Clone)]
+struct FailureContext {
+    error: String,
+    events_tail: String,
+    findings: Option<ValidatorOutput>,
+}
+
+/// Track B: package the failure context. The events tail reuses the shared
+/// truncation helpers (`sanitize_excerpt` per line, `tail_chars` for the
+/// bounded whole) — untrusted event payloads stay capped and sanitized.
+async fn build_failure_context(
+    ctx: &PipelineCtx,
+    run_id: &str,
+    idx: i64,
+    error: &str,
+) -> FailureContext {
+    let events_tail = match ctx.store.list_lane_events(run_id, idx).await {
+        Ok(events) => {
+            let start = events.len().saturating_sub(12);
+            let lines: Vec<String> = events[start..]
+                .iter()
+                .map(|event| {
+                    format!(
+                        "{}: {}",
+                        event.kind,
+                        harness::sanitize_excerpt(&event.payload, 300)
+                    )
+                })
+                .collect();
+            harness::tail_chars(&lines.join("\n"), 4096)
+        }
+        Err(_) => String::new(),
+    };
+    let findings = ctx
+        .store
+        .get_lane(run_id, idx)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|l| l.val_report_json)
+        .and_then(|json| prompts::parse_validator_report(&json));
+    FailureContext {
+        error: lane_error_message(error),
+        events_tail,
+        findings,
+    }
+}
+
+/// Track A: the lane-total budget check — `started_ms` is the lane's run_lane
+/// entry time; the budget covers every phase (implementer attempts, revision
+/// passes, validator attempts, requeue waits). A phase already running is
+/// never aborted mid-flight; the check only pre-empts a phase before it
+/// starts.
+fn lane_budget_exhausted(started_ms: i64, budget: Duration) -> bool {
+    now_ms() - started_ms >= budget.as_millis() as i64
+}
+
+/// Track A: the lane-total budget stop path — the same terminal bookkeeping
+/// as the other stop conditions (lane error, Failed state, sprite destroyed,
+/// best-effort). The lane is excluded from the judge set exactly like them.
+async fn stop_lane_budget(ctx: &Arc<PipelineCtx>, run_id: &str, idx: i64) -> Result<(), LaneStop> {
+    let error = "lane budget exhausted";
+    let _ = ctx
+        .store
+        .append_lane_event(
+            run_id,
+            idx,
+            now_ms(),
+            "log",
+            &format!(
+                "{error}; lane excluded from judge set (lane total budget: {}ms)",
+                ctx.config.lane_total_deadline.as_millis()
+            ),
+        )
+        .await;
+    let _ = ctx.store.set_lane_error(run_id, idx, error).await;
+    let _ = transition(ctx, run_id, idx, LaneState::Failed).await;
+    if let Ok(Some(l)) = ctx.store.get_lane(run_id, idx).await {
+        if let Some(name) = l.sprite_name {
+            let _ = ctx.sprite.destroy(&name).await;
+        }
+    }
+    publish(ctx, run_id).await;
+    Err(LaneStop::BudgetExhausted)
+}
+
 #[derive(Debug, Clone)]
 pub struct PipelineCtx {
     pub store: Store,
@@ -461,6 +592,12 @@ async fn drop_hub(ctx: &PipelineCtx, run_id: &str) {
     }
 }
 
+/// Track B (self-heal): lane execution wrapper. A lane cycle that hard-fails
+/// after the existing retry budgets (implementer budget exhausted, harness
+/// failure, sprite loss, validator crash) gets ONE self-heal attempt: destroy
+/// the old sprite, spawn fresh, and re-run the implementer phase with the
+/// failure context injected as DATA (`prompts::retry_prompt`). Budget and
+/// review-loop stops are never self-healed.
 async fn run_lane(
     ctx: Arc<PipelineCtx>,
     run_id: String,
@@ -468,6 +605,68 @@ async fn run_lane(
     harness: HarnessMode,
     mut reserved: Option<OwnedSemaphorePermit>,
 ) -> Result<(), String> {
+    let mut failure_context: Option<FailureContext> = None;
+    let mut self_heals = 0usize;
+    loop {
+        let res = run_lane_once(
+            &ctx,
+            &run_id,
+            idx,
+            &harness,
+            reserved.take(),
+            failure_context.as_ref(),
+        )
+        .await;
+        match res {
+            Ok(()) => return Ok(()),
+            Err(LaneStop::HardFail(e)) => {
+                if self_heals >= ctx.config.self_heal_attempts {
+                    return Err(e);
+                }
+                self_heals += 1;
+                // UI-visible recovery marker.
+                let _ = ctx
+                    .store
+                    .append_lane_event(
+                        &run_id,
+                        idx,
+                        now_ms(),
+                        "self_heal",
+                        &format!(
+                            "self-heal attempt {self_heals}: lane hard-failed, re-running the implementer phase on a fresh sprite"
+                        ),
+                    )
+                    .await;
+                let _ = ctx.store.increment_lane_self_heals(&run_id, idx).await;
+                // Destroy the old sprite if any still exists (best-effort:
+                // the hard-fail path normally already destroyed it) so the
+                // fresh spawn of the re-run cannot collide on the name.
+                if let Ok(Some(l)) = ctx.store.get_lane(&run_id, idx).await {
+                    if let Some(name) = l.sprite_name {
+                        let _ = ctx.sprite.destroy(&name).await;
+                    }
+                }
+                // A recovered lane must not carry the failed attempt's error
+                // into the second run (same reset the in-loop retry uses).
+                let _ = ctx.store.set_lane_error(&run_id, idx, "").await;
+                failure_context = Some(build_failure_context(&ctx, &run_id, idx, &e).await);
+                publish(&ctx, &run_id).await;
+            }
+            Err(other) => return Err(other.error()),
+        }
+    }
+}
+
+/// One lane cycle: implementer phase -> validator/review loop. Ok(()) = the
+/// lane validated; Err carries how the cycle stopped.
+async fn run_lane_once(
+    ctx: &Arc<PipelineCtx>,
+    run_id: &str,
+    idx: i64,
+    harness: &HarnessMode,
+    mut reserved: Option<OwnedSemaphorePermit>,
+    failure: Option<&FailureContext>,
+) -> Result<(), LaneStop> {
     let mut attempts = 0;
     // R3-A #4: two independent retry budgets. Lane-level failures (transient
     // infra) consume `retries_per_lane`; harness-attributable failures (probe,
@@ -485,15 +684,28 @@ async fn run_lane(
     // tighter retry cap.
     let mut slot_requeues = 0;
     let mut rate_limit_requeues = 0;
+    // Track A: the lane-total budget is measured from run_lane entry and
+    // pre-empts every new phase (implementer attempt, validator attempt,
+    // revision pass) but never aborts a phase mid-flight.
+    let lane_started_ms = now_ms();
 
     // --- Implementer phase (F9): sprite creation + implementer session +
     // 200 gate + artifacts. ONLY implementer-phase failures destroy the
     // sprite and recreate it.
     let phase = loop {
+        if lane_budget_exhausted(lane_started_ms, ctx.config.lane_total_deadline) {
+            return stop_lane_budget(ctx, run_id, idx).await;
+        }
         attempts += 1;
-        let res =
-            run_implementer_phase(ctx.clone(), run_id.clone(), idx, &harness, reserved.take())
-                .await;
+        let res = run_implementer_phase(
+            ctx.clone(),
+            run_id.to_owned(),
+            idx,
+            harness,
+            reserved.take(),
+            failure,
+        )
+        .await;
         match res {
             Ok(p) => break p,
             Err(e) => {
@@ -621,17 +833,26 @@ async fn run_lane(
                     // hard fail / skip
                     let _ = ctx
                         .store
-                        .set_lane_error(&run_id, idx, &lane_error_message(&e))
+                        .set_lane_error(run_id, idx, &lane_error_message(&e))
                         .await;
-                    let _ = transition(&ctx, &run_id, idx, LaneState::Failed).await;
+                    let _ = transition(ctx, run_id, idx, LaneState::Failed).await;
                     // best-effort destroy
-                    if let Ok(Some(l)) = ctx.store.get_lane(&run_id, idx).await {
+                    if let Ok(Some(l)) = ctx.store.get_lane(run_id, idx).await {
                         if let Some(name) = l.sprite_name {
                             let _ = ctx.sprite.destroy(&name).await;
                         }
                     }
-                    publish(&ctx, &run_id).await;
-                    return Err(e);
+                    publish(ctx, run_id).await;
+                    // Track B: hard fail — the self-heal wrapper decides
+                    // whether to attempt one fresh-sprite recovery re-run.
+                    // A spawn resource failure (rate limit / slot exhaustion)
+                    // is platform-wide: a fresh sprite hits the same limit,
+                    // so it is never self-healed.
+                    if queue::is_sprite_rate_limit_error(&e) || queue::is_slot_exhaustion_error(&e)
+                    {
+                        return Err(LaneStop::SpawnLimit(e));
+                    }
+                    return Err(LaneStop::HardFail(e));
                 }
             }
         }
@@ -644,7 +865,7 @@ async fn run_lane(
     } = phase;
     let lane = ctx
         .store
-        .get_lane(&run_id, idx)
+        .get_lane(run_id, idx)
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("lane {idx} missing"))?;
@@ -662,6 +883,9 @@ async fn run_lane(
     loop {
         let mut val_retries = 0;
         let val_out = loop {
+            if lane_budget_exhausted(lane_started_ms, ctx.config.lane_total_deadline) {
+                return stop_lane_budget(ctx, run_id, idx).await;
+            }
             let res = run_validator_phase(
                 &ctx,
                 &run_id,
@@ -696,12 +920,15 @@ async fn run_lane(
                     }
                     let _ = ctx
                         .store
-                        .set_lane_error(&run_id, idx, &lane_error_message(&e))
+                        .set_lane_error(run_id, idx, &lane_error_message(&e))
                         .await;
-                    let _ = transition(&ctx, &run_id, idx, LaneState::Failed).await;
+                    let _ = transition(ctx, run_id, idx, LaneState::Failed).await;
                     let _ = ctx.sprite.destroy(&sprite_name).await;
-                    publish(&ctx, &run_id).await;
-                    return Err(e);
+                    publish(ctx, run_id).await;
+                    // Track B: a validator crash after the in-place retry
+                    // budget is a hard fail — self-healable via a fresh
+                    // sprite re-run.
+                    return Err(LaneStop::HardFail(e));
                 }
             }
         };
@@ -738,8 +965,8 @@ async fn run_lane(
             ctx.store.add_lane_cost(&run_id, idx, cost).await.ok();
         }
         if !needs_revision {
-            transition(&ctx, &run_id, idx, LaneState::Validated).await?;
-            publish(&ctx, &run_id).await;
+            transition(ctx, run_id, idx, LaneState::Validated).await?;
+            publish(ctx, run_id).await;
             return Ok(());
         }
 
@@ -758,21 +985,27 @@ async fn run_lane(
             let _ = ctx
                 .store
                 .append_lane_event(
-                    &run_id,
+                    run_id,
                     idx,
                     now_ms(),
                     "log",
                     &format!("{error}; lane excluded from judge set"),
                 )
                 .await;
-            let _ = ctx.store.set_lane_error(&run_id, idx, error).await;
-            let _ = transition(&ctx, &run_id, idx, LaneState::Failed).await;
+            let _ = ctx.store.set_lane_error(run_id, idx, error).await;
+            let _ = transition(ctx, run_id, idx, LaneState::Failed).await;
             let _ = ctx.sprite.destroy(&sprite_name).await;
-            publish(&ctx, &run_id).await;
-            return Err(error.to_owned());
+            publish(ctx, run_id).await;
+            // Track B: a review-loop stop is a quality verdict about the work
+            // (no progress / revision cap), not an infra failure — it is
+            // never self-healed.
+            return Err(LaneStop::ReviewLoopStop(error.to_owned()));
         }
         previous_report = Some(report.clone());
         revisions += 1;
+        if lane_budget_exhausted(lane_started_ms, ctx.config.lane_total_deadline) {
+            return stop_lane_budget(ctx, run_id, idx).await;
+        }
         match run_revision_pass(
             &ctx,
             &run_id,
@@ -793,12 +1026,14 @@ async fn run_lane(
             Err(e) => {
                 let _ = ctx
                     .store
-                    .set_lane_error(&run_id, idx, &lane_error_message(&e))
+                    .set_lane_error(run_id, idx, &lane_error_message(&e))
                     .await;
-                let _ = transition(&ctx, &run_id, idx, LaneState::Failed).await;
+                let _ = transition(ctx, run_id, idx, LaneState::Failed).await;
                 let _ = ctx.sprite.destroy(&sprite_name).await;
-                publish(&ctx, &run_id).await;
-                return Err(e);
+                publish(ctx, run_id).await;
+                // Track B: a crashed revision pass (harness/sprite loss) is a
+                // hard fail — self-healable via a fresh sprite re-run.
+                return Err(LaneStop::HardFail(e));
             }
         }
     }
@@ -1038,12 +1273,14 @@ struct ImplPhaseOutcome {
     tarball_bytes: Option<Vec<u8>>,
 }
 
+#[allow(clippy::too_many_arguments)] // phase fn mirrors the pipeline's call shape
 async fn run_implementer_phase(
     ctx: Arc<PipelineCtx>,
     run_id: String,
     idx: i64,
     harness: &HarnessMode,
     reserved: Option<OwnedSemaphorePermit>,
+    failure: Option<&FailureContext>,
 ) -> Result<ImplPhaseOutcome, String> {
     // --- Implementer phase: acquire slot (a queue-promoted lane reuses its
     // pre-reserved permit on the first attempt).
@@ -1184,7 +1421,7 @@ async fn run_implementer_phase(
     // run implementer harness (deadline enforced)
     let plan_rule =
         prompts::planning_first_rule(&queue::plan_until_label(started, ctx.config.impl_deadline));
-    let prompt = impl_prompt_for(&variant_json, &plan_rule)?;
+    let prompt = impl_prompt_for(&variant_json, &plan_rule, failure)?;
     let impl_result = tokio::time::timeout(
         ctx.config.impl_deadline,
         run_implementer(
@@ -1383,16 +1620,38 @@ struct ValRunResult {
     report: ValidatorOutput,
 }
 
-fn impl_prompt_for(variant_json: &str, plan_rule: &str) -> Result<prompts::Prompt, String> {
+fn impl_prompt_for(
+    variant_json: &str,
+    plan_rule: &str,
+    failure: Option<&FailureContext>,
+) -> Result<prompts::Prompt, String> {
     let variant: Value =
         serde_json::from_str(variant_json).map_err(|e| format!("implementer variant: {e}"))?;
-    Ok(match variant.get("impl_prompt").and_then(Value::as_str) {
-        Some(case_impl_prompt) => prompts::implementer_case_prompt(
-            &prompts::impl_prompt_with_constraints(case_impl_prompt),
-            plan_rule,
+    let original = match variant.get("impl_prompt").and_then(Value::as_str) {
+        Some(case_impl_prompt) => case_impl_prompt.to_owned(),
+        None => format!(
+            "Build the web project described by the variant:\n{}",
+            serde_json::to_string_pretty(&variant).unwrap_or_default()
         ),
-        None => prompts::implementer_prompt(&variant, plan_rule),
-    })
+    };
+    match failure {
+        // Track B self-heal: the failure context rides as pure DATA.
+        Some(f) => Ok(prompts::retry_prompt(
+            &original,
+            &prompts::RetryFailure {
+                error: &f.error,
+                events_tail: &f.events_tail,
+                findings: f.findings.as_ref(),
+            },
+        )),
+        None => Ok(match variant.get("impl_prompt").and_then(Value::as_str) {
+            Some(case_impl_prompt) => prompts::implementer_case_prompt(
+                &prompts::impl_prompt_with_constraints(case_impl_prompt),
+                plan_rule,
+            ),
+            None => prompts::implementer_prompt(&variant, plan_rule),
+        }),
+    }
 }
 
 fn revision_impl_prompt_for(
@@ -2293,6 +2552,23 @@ mod tests {
     #![allow(clippy::unwrap_used)] // test code: panics on failure are the assertion mechanism
 
     use super::*;
+
+    /// Track A: the budget check is a pure wall-clock comparison — exhausted
+    /// at/after the budget, not before it.
+    #[test]
+    fn lane_budget_exhausted_is_pure_wall_clock_comparison() {
+        let now = store::now_ms();
+        assert!(!lane_budget_exhausted(now, Duration::from_secs(20 * 60)));
+        assert!(lane_budget_exhausted(now, Duration::ZERO));
+        assert!(lane_budget_exhausted(
+            now - 21 * 60 * 1000,
+            Duration::from_secs(20 * 60)
+        ));
+        assert!(!lane_budget_exhausted(
+            now - 19 * 60 * 1000,
+            Duration::from_secs(20 * 60)
+        ));
+    }
 
     #[test]
     fn tail_4k_cuts_on_char_boundary() {

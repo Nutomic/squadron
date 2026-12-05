@@ -46,6 +46,9 @@ pub struct LaneSnapshot {
     pub idx: i64,
     pub state: String,
     pub revisions: i64,
+    /// Track B (self-heal): how many fresh-sprite recovery re-runs the lane
+    /// has had (0 = never hard-failed); the dashboard can show recovery.
+    pub self_heal_attempts: i64,
     pub model: Option<String>,
     pub impl_url: Option<String>,
     pub cost_usd: Option<f64>,
@@ -109,6 +112,7 @@ pub fn lane_snapshot(run: &Run, lane: &Lane, cost_series: Option<Vec<f64>>) -> L
         idx: lane.idx,
         state: lane.state.clone(),
         revisions: lane.revisions,
+        self_heal_attempts: lane.self_heal_attempts,
         model: lane.impl_model.clone(),
         impl_url: lane.impl_url.clone(),
         cost_usd: lane.cost_usd,
@@ -224,6 +228,7 @@ mod tests {
             impl_url: None,
             state: "validated".to_owned(),
             revisions: 0,
+            self_heal_attempts: 0,
             impl_model: None,
             impl_summary: None,
             impl_files: None,
@@ -329,6 +334,21 @@ mod tests {
         assert_eq!(snap.revisions, 2);
         let json = serde_json::to_string(&snap).unwrap_or_default();
         assert!(json.contains("\"revisions\":2"), "snapshot JSON: {json}");
+    }
+
+    /// Track B (self-heal): the recovery count rides the snapshot so the
+    /// dashboard can show that a hard-failed lane recovered.
+    #[test]
+    fn lane_snapshot_exposes_self_heal_attempts() {
+        let mut l = lane();
+        l.self_heal_attempts = 1;
+        let snap = lane_snapshot(&run(), &l, None);
+        assert_eq!(snap.self_heal_attempts, 1);
+        let json = serde_json::to_string(&snap).unwrap_or_default();
+        assert!(
+            json.contains("\"selfHealAttempts\":1"),
+            "snapshot JSON: {json}"
+        );
     }
 
     /// Wave D: progress payloads parse strictly; garbage is ignored.
