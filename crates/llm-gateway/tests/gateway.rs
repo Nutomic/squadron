@@ -267,7 +267,7 @@ async fn timeout_is_retried_then_reported() {
             let seen = seen.clone();
             async move {
                 seen.record(&headers, &body);
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                tokio::time::sleep(Duration::from_millis(900)).await;
                 Json(response("late", json!(0.0)))
             }
         }),
@@ -277,7 +277,11 @@ async fn timeout_is_retried_then_reported() {
         "test-key",
         format!("http://127.0.0.1:{port}/chat/completions"),
     )
-    .with_timeout(Duration::from_millis(30));
+    // Wide margins (known flake: 30ms/250ms failed ~1 in 4 under load — the
+    // response raced the client timeout between attempts). Semantics kept:
+    // the first attempt times out, one retry happens, the timeout is then
+    // reported instead of silently swallowed.
+    .with_timeout(Duration::from_millis(250));
     let error = client
         .chat(&ChatRequest::new("model").user("hi"))
         .await
