@@ -31,16 +31,8 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: cargo clippy (strict)
-        run: |
-          cargo clippy --workspace --all-targets -- \
-            -D warnings \
-            -D clippy::unwrap_used \
-            -D clippy::panic \
-            -D clippy::todo \
-            -D clippy::dbg_macro \
-            -D clippy::print_stdout \
-            -D clippy::print_stderr
+      - name: cargo clippy (strict, lints live in [workspace.lints.clippy])
+        run: cargo clippy --workspace --all-targets
 
   rust-test:
     name: rust-test

@@ -15,7 +15,7 @@ All cargo commands need a real multi-core box — this repo's development happen
 - Tests: `SQLX_OFFLINE=true cargo test --workspace`
 - Release: `SQLX_OFFLINE=true cargo build --release -p squadron`
 - Island (Svelte/Vite): `cd crates/squadron/island && npm ci && npm run build` — commit the `dist` output.
-- Strict clippy (CI enforces): no `unwrap`/`panic!`/`expect` in non-test code (`-D clippy::unwrap_used`, `-D clippy::panic`, etc.).
+- Strict clippy is enforced via `[workspace.lints.clippy]` in the root `Cargo.toml` — plain `cargo clippy --workspace --all-targets` is the gate (CI and sprite workers must not pass extra flags). No `unwrap`/`panic!`/`expect`/`todo!`/`dbg!`/`print!` in non-test code.
 
 `SQLX_OFFLINE=true` is required — queries are compile-time checked via the checked-in offline cache; never run against a live DB for compilation.
 

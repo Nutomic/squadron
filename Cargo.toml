@@ -36,5 +36,18 @@ llm-gateway = { path = "crates/llm-gateway" }
 prompts = { path = "crates/prompts" }
 store = { path = "crates/store" }
 
+[workspace.lints.rust]
+# Mirrors the former CI `cargo clippy -- -D warnings ...` flag list (now
+# plain `cargo clippy` everywhere — CI and sprite workers cannot drift).
+warnings = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+
 [workspace.lints.cargo]
 unused_workspace_dependencies = "deny"
