@@ -71,11 +71,11 @@ jobs:
         run: |
           pip install yamllint
           yamllint -c .yamllint.yml .
-      - name: TOML lint (Cargo files + fly.toml)
+      - name: TOML lint (Cargo files)
         run: |
           python3 - <<'EOF'
           import glob, tomllib
-          files = ["Cargo.toml", "fly.toml"] + glob.glob("crates/**/Cargo.toml", recursive=True)
+          files = ["Cargo.toml"] + glob.glob("crates/**/Cargo.toml", recursive=True)
           for p in sorted(set(files)):
               with open(p, "rb") as f:
                   tomllib.load(f)

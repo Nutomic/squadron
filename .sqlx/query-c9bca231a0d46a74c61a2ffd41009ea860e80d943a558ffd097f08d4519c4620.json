@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id, brief, status, n_lanes, created_at, judge_verdict, winner_lane, total_cost_usd, finished_at FROM runs WHERE id = ?",
+  "query": "SELECT id, brief, status, n_lanes, created_at, judge_verdict, winner_lane, total_cost_usd, finished_at, base_run_id, chain_id FROM runs ORDER BY created_at DESC",
   "describe": {
     "columns": [
       {
@@ -47,10 +47,20 @@
         "name": "finished_at",
         "ordinal": 8,
         "type_info": "Integer"
+      },
+      {
+        "name": "base_run_id",
+        "ordinal": 9,
+        "type_info": "Text"
+      },
+      {
+        "name": "chain_id",
+        "ordinal": 10,
+        "type_info": "Text"
       }
     ],
     "parameters": {
-      "Right": 1
+      "Right": 0
     },
     "nullable": [
       true,
@@ -61,8 +71,10 @@
       true,
       true,
       true,
+      true,
+      true,
       true
     ]
   },
-  "hash": "3dae0fabe31970ef2b8c905e958e0eaea21947c838c6e6b9cd3d5c31b1116ee1"
+  "hash": "c9bca231a0d46a74c61a2ffd41009ea860e80d943a558ffd097f08d4519c4620"
 }

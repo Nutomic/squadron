@@ -55,6 +55,11 @@ const SAMPLE_SHORTS: [&str; 3] = [
 pub fn router(state: SharedState) -> Router {
     Router::new()
         .route("/", get(index))
+        .route(
+            "/settings",
+            get(crate::settings::settings_page).post(crate::settings::save_settings),
+        )
+        .route("/settings/test", post(crate::settings::test_connection))
         .route("/runs", get(runs_page))
         .route("/runs/table", get(runs_table))
         // Track D: cross-run quality leaderboard, grouped by agent count.
@@ -86,7 +91,13 @@ pub struct Brief {
     pub short: String,
 }
 
-async fn index() -> Response {
+/// UI decision 12: first start (no `base_url` in the SQLite config) — the
+/// home page shows the settings panel instead of the launch form; afterwards
+/// the gear button in the header reopens the panel.
+async fn index(State(state): State<SharedState>) -> Response {
+    if !crate::settings::has_endpoint(&state.store).await {
+        return crate::settings::first_start_page(&state).await;
+    }
     let token = csrf::new_token();
     let tpl = IndexTemplate {
         briefs: SAMPLE_BRIEFS
@@ -122,6 +133,9 @@ pub struct ConfirmBody {
     /// happens at confirm time.
     #[serde(default)]
     pub cases: Vec<CaseInput>,
+    /// Squadron Lab: the web project on disk this run iterates on (absolute
+    /// path to an existing folder). Every lane gets its own copy.
+    pub target_dir: Option<String>,
     /// Review F3 #3: double-submit token (must match the squadron_csrf cookie).
     pub csrf_token: Option<String>,
 }
@@ -167,9 +181,9 @@ async fn preview(
     // (F12): a fresh id per preview keeps user sessions from bleeding into
     // each other; nothing with this id is persisted.
     let preview_id = format!("preview-{}", uuid::Uuid::new_v4().simple());
-    let cases = match &state.machine_llm {
+    let cases = match state.machine_llm().await {
         Some(llm) => {
-            orchestrator::decompose_brief(llm, &preview_id, &brief)
+            orchestrator::decompose_brief(&llm, &preview_id, &brief)
                 .await
                 .cases
         }
@@ -299,9 +313,29 @@ async fn confirm(
     if let Err(rejection) = state.limiter.check(&ip, &state.store).await {
         return too_many_requests_json(&rejection);
     }
+    // Squadron Lab: the target folder must exist and be a directory when
+    // given (it is copied per lane before any agent runs).
+    let target_dir = match body.target_dir.as_deref() {
+        None => None,
+        Some(raw) if raw.trim().is_empty() => None,
+        Some(raw) => {
+            let path = std::path::PathBuf::from(raw.trim());
+            if !path.is_absolute() {
+                return (StatusCode::BAD_REQUEST, "target_dir must be absolute").into_response();
+            }
+            if !path.is_dir() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "target_dir must be an existing directory",
+                )
+                    .into_response();
+            }
+            Some(path)
+        }
+    };
     // F24: the submitted cases DRIVE the pipeline — one execution path with
     // decomposed runs (run row + lanes + slot accounting + start/enqueue).
-    match state.start_pipeline_cases(brief, cases).await {
+    match state.start_pipeline_cases(brief, cases, target_dir).await {
         Ok(run) => {
             state.limiter.record(&ip, &run.id);
             (
@@ -704,15 +738,13 @@ async fn gallery(State(state): State<SharedState>, Path(run_id): Path<String>) -
         return not_found();
     };
     // R2 finding 2: viewing the gallery enqueues pending renders so gallery
-    // cards fill in without visiting each lane page first — and lazily
-    // revives lanes whose public URL died with the sprite's sleep (F30).
-    // A TERMINAL run additionally re-adopts failed/pending screenshot lanes
-    // through the bounded requeue (R2 backlog: screenshot failed-state
-    // re-adoption) — see `adopt_screenshot_render`.
+    // cards fill in without visiting each lane page first. A TERMINAL run
+    // additionally re-adopts failed/pending screenshot lanes through the
+    // bounded requeue (R2 backlog: screenshot failed-state re-adoption) — see
+    // `adopt_screenshot_render`.
     if let Ok(lanes) = state.store.list_lanes(&run.id).await {
         for lane in &lanes {
             adopt_screenshot_render(&state, &run, lane);
-            spawn_lane_revive(&state, &run.id, lane);
         }
     }
     let token = csrf::new_token();
@@ -869,9 +901,9 @@ fn enqueue_pending_render(queue: &orchestrator::ScreenshotQueue, run_id: &str, l
 /// terminal time, or the judge-time 200 gate skipped it) or `failed`
 /// (attempted and settled without a frame) never resolves: `request` adopts a
 /// persisted terminal state and would return it forever. Viewing the run
-/// re-adopts both through ONE bounded re-render attempt — the capture gate +
-/// revive machinery decide live/dead, and a still-dead lane settles back to
-/// `failed` with no frame. The guard is the revive-cooldown shape: at most
+/// re-adopts both through ONE bounded re-render attempt — the capture gate
+/// decides live/dead, and a still-dead lane settles back to
+/// `failed` with no frame. The guard is the requeue-cooldown shape: at most
 /// one re-adoption per lane per hour, persisted as a `screenshot_requeue`
 /// lane event so it survives restarts — a permanently-dead lane must not
 /// re-render on every view.
@@ -957,53 +989,11 @@ async fn lane_detail(
     lane_tpl.val_features = val_features;
     lane_tpl.val_bugs = val_bugs;
     lane_tpl.val_security = val_security;
-    // #3: viewing a lane also triggers the lazy screenshot render — and the
-    // lazy lane revival (F30) when its public URL went dead. The terminal-run
-    // re-adoption (failed/pending re-render, bounded) rides the same entry.
+    // #3: viewing a lane also triggers the lazy screenshot render. The
+    // terminal-run re-adoption (failed/pending re-render, bounded) rides the
+    // same entry.
     adopt_screenshot_render(&state, &run, &lane);
-    spawn_lane_revive(&state, &run_id, &lane);
     HtmlResponse(lane_tpl.render().unwrap_or_default()).into_response()
-}
-
-/// F30: lazy lane revival. Spawned in the background so the page render is
-/// never blocked: the revive module probes the lane's public URL, and when a
-/// previously-good URL is dead it execs the lane's stored run_command
-/// detached nohup-style on the lane sprite, waits, and re-verifies the 200
-/// (logging `lane_revived` / `lane_revive_failed` lane events). Attempts are
-/// capped at one per lane per hour inside the revive module. Skipped for
-/// test/fixture lanes and for lanes whose implementer phase never passed the
-/// 200-gate (only previously-good URLs are revived).
-fn spawn_lane_revive(state: &AppState, run_id: &str, lane: &Lane) {
-    if state.config.test_mode || state.fixtures {
-        return;
-    }
-    let (Some(sprite_name), Some(url)) = (&lane.sprite_name, &lane.impl_url) else {
-        return;
-    };
-    if !matches!(lane.state.as_str(), "done" | "validated" | "judged") {
-        return;
-    }
-    let store = state.store.clone();
-    let sprite = state.sprite.clone();
-    let allow_loopback = state.config.probe_allow_loopback;
-    let rid = run_id.to_owned();
-    let idx = lane.idx;
-    let sprite_name = sprite_name.clone();
-    let url = url.clone();
-    tokio::spawn(async move {
-        let workdir = orchestrator::pipeline::sprite_workdir(&rid, idx);
-        let _ = orchestrator::revive::revive_lane(
-            &store,
-            &sprite,
-            &rid,
-            idx,
-            &sprite_name,
-            &url,
-            &workdir,
-            allow_loopback,
-        )
-        .await;
-    });
 }
 
 async fn thumb(

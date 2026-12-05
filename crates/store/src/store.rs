@@ -30,6 +30,7 @@ macro_rules! lane_from_query_row {
             tokei_json: $row.tokei_json,
             screenshot_path: $row.screenshot_path,
             screenshot_state: $row.screenshot_state,
+            local_path: $row.local_path,
             console_tail: $row.console_tail,
             cost_usd: $row.cost_usd,
             error: $row.error,
@@ -97,9 +98,41 @@ impl Store {
             .ok_or_else(|| StoreError::NotFound(id))
     }
 
+    /// Squadron Lab chains: a follow-up run seeded from a previous run's lane
+    /// (`base_run_id` = the seed source, `chain_id` = the shared descent id).
+    /// Plain `create_run` stays the chain-root entry point.
+    pub async fn create_chained_run(
+        &self,
+        brief: &str,
+        n_lanes: i64,
+        created_at: i64,
+        base_run_id: &str,
+        chain_id: &str,
+    ) -> Result<Run, StoreError> {
+        if n_lanes <= 0 {
+            return Err(StoreError::Invalid("n_lanes must be positive".to_owned()));
+        }
+        let id = new_run_id();
+        sqlx::query!(
+            "INSERT INTO runs (id, brief, status, n_lanes, created_at, base_run_id, chain_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            id,
+            brief,
+            "queued",
+            n_lanes,
+            created_at,
+            base_run_id,
+            chain_id
+        )
+        .execute(&self.pool)
+        .await?;
+        self.get_run(&id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(id))
+    }
+
     pub async fn get_run(&self, id: &str) -> Result<Option<Run>, StoreError> {
         let row = sqlx::query!(
-            "SELECT id, brief, status, n_lanes, created_at, judge_verdict, winner_lane, total_cost_usd, finished_at FROM runs WHERE id = ?",
+            "SELECT id, brief, status, n_lanes, created_at, judge_verdict, winner_lane, total_cost_usd, finished_at, base_run_id, chain_id FROM runs WHERE id = ?",
             id
         )
         .fetch_optional(&self.pool)
@@ -116,12 +149,14 @@ impl Store {
             winner_lane: row.winner_lane,
             total_cost_usd: row.total_cost_usd,
             finished_at: row.finished_at,
+            base_run_id: row.base_run_id,
+            chain_id: row.chain_id,
         }))
     }
 
     pub async fn list_runs(&self) -> Result<Vec<Run>, StoreError> {
         let rows = sqlx::query!(
-            "SELECT id, brief, status, n_lanes, created_at, judge_verdict, winner_lane, total_cost_usd, finished_at FROM runs ORDER BY created_at DESC"
+            "SELECT id, brief, status, n_lanes, created_at, judge_verdict, winner_lane, total_cost_usd, finished_at, base_run_id, chain_id FROM runs ORDER BY created_at DESC"
         )
         .fetch_all(&self.pool)
         .await?;
@@ -138,6 +173,8 @@ impl Store {
                 winner_lane: row.winner_lane,
                 total_cost_usd: row.total_cost_usd,
                 finished_at: row.finished_at,
+                base_run_id: row.base_run_id,
+                chain_id: row.chain_id,
             })
             .collect())
     }
@@ -159,10 +196,11 @@ impl Store {
     /// `set_run_n_lanes` precedent.
     pub async fn list_queued_runs(&self) -> Result<Vec<Run>, StoreError> {
         use sqlx::Row;
-        let rows =
-            sqlx::query("SELECT id, brief, status, n_lanes, created_at, judge_verdict, winner_lane, total_cost_usd, finished_at FROM runs WHERE status = 'queued' ORDER BY created_at ASC, id ASC")
-                .fetch_all(&self.pool)
-                .await?;
+        let rows = sqlx::query(
+            "SELECT id, brief, status, n_lanes, created_at, judge_verdict, winner_lane, total_cost_usd, finished_at, base_run_id, chain_id FROM runs WHERE status = 'queued' ORDER BY created_at ASC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
         Ok(rows
             .into_iter()
             .map(|row| Run {
@@ -175,6 +213,8 @@ impl Store {
                 winner_lane: row.try_get("winner_lane").ok(),
                 total_cost_usd: row.try_get("total_cost_usd").ok(),
                 finished_at: row.try_get("finished_at").ok(),
+                base_run_id: row.try_get("base_run_id").ok(),
+                chain_id: row.try_get("chain_id").ok(),
             })
             .collect())
     }
@@ -324,7 +364,7 @@ impl Store {
 
     pub async fn get_lane(&self, run_id: &str, idx: i64) -> Result<Option<Lane>, StoreError> {
         let row = sqlx::query!(
-            "SELECT run_id, idx, variant_json, sprite_name, impl_url, state, revisions, self_heal_attempts, impl_model, impl_summary, impl_files, impl_started_at, impl_deadline, val_model, val_verdict, val_summary, val_quality, val_started_at, val_deadline, val_report_json, tarball_path, tokei_json, screenshot_path, screenshot_state, console_tail, cost_usd, error FROM lanes WHERE run_id = ? AND idx = ?",
+            "SELECT run_id, idx, variant_json, sprite_name, impl_url, state, revisions, self_heal_attempts, impl_model, impl_summary, impl_files, impl_started_at, impl_deadline, val_model, val_verdict, val_summary, val_quality, val_started_at, val_deadline, val_report_json, tarball_path, tokei_json, screenshot_path, screenshot_state, local_path, console_tail, cost_usd, error FROM lanes WHERE run_id = ? AND idx = ?",
             run_id,
             idx
         )
@@ -335,7 +375,7 @@ impl Store {
 
     pub async fn list_lanes(&self, run_id: &str) -> Result<Vec<Lane>, StoreError> {
         let rows = sqlx::query!(
-            "SELECT run_id, idx, variant_json, sprite_name, impl_url, state, revisions, self_heal_attempts, impl_model, impl_summary, impl_files, impl_started_at, impl_deadline, val_model, val_verdict, val_summary, val_quality, val_started_at, val_deadline, val_report_json, tarball_path, tokei_json, screenshot_path, screenshot_state, console_tail, cost_usd, error FROM lanes WHERE run_id = ? ORDER BY idx ASC",
+            "SELECT run_id, idx, variant_json, sprite_name, impl_url, state, revisions, self_heal_attempts, impl_model, impl_summary, impl_files, impl_started_at, impl_deadline, val_model, val_verdict, val_summary, val_quality, val_started_at, val_deadline, val_report_json, tarball_path, tokei_json, screenshot_path, screenshot_state, local_path, console_tail, cost_usd, error FROM lanes WHERE run_id = ? ORDER BY idx ASC",
             run_id
         )
         .fetch_all(&self.pool)
@@ -370,16 +410,14 @@ impl Store {
         &self,
         run_id: &str,
         idx: i64,
-        sprite_name: &str,
-        impl_url: &str,
+        local_path: Option<&str>,
         model: &str,
         started_at: i64,
         deadline: i64,
     ) -> Result<(), StoreError> {
         let result = sqlx::query!(
-            "UPDATE lanes SET sprite_name = ?, impl_url = ?, impl_model = ?, impl_started_at = ?, impl_deadline = ? WHERE run_id = ? AND idx = ?",
-            sprite_name,
-            impl_url,
+            "UPDATE lanes SET local_path = COALESCE(?, local_path), impl_model = ?, impl_started_at = ?, impl_deadline = ? WHERE run_id = ? AND idx = ?",
+            local_path,
             model,
             started_at,
             deadline,
@@ -514,6 +552,87 @@ impl Store {
         .execute(&self.pool)
         .await?;
         ensure_lane(result.rows_affected(), run_id, idx)
+    }
+
+    /// Squadron Lab: persist the lane's on-disk copy of the target folder
+    /// (`$SQUADRON_DATA/runs/<run_id>/lanes/<n>/`). `None` clears the path
+    /// (self-heal re-runs re-snapshot from a fresh copy).
+    pub async fn set_lane_local_path(
+        &self,
+        run_id: &str,
+        idx: i64,
+        local_path: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let result = sqlx::query!(
+            "UPDATE lanes SET local_path = ? WHERE run_id = ? AND idx = ?",
+            local_path,
+            run_id,
+            idx
+        )
+        .execute(&self.pool)
+        .await?;
+        ensure_lane(result.rows_affected(), run_id, idx)
+    }
+
+    /// Squadron Lab: the lane's local site URL (127.0.0.1:<lane port> once
+    /// the lane-server lifecycle lands; None clears it). Raw query: the
+    /// offline-cache regeneration for one optional setter is not worth it.
+    pub async fn set_lane_impl_url(
+        &self,
+        run_id: &str,
+        idx: i64,
+        url: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let result = sqlx::query("UPDATE lanes SET impl_url = ? WHERE run_id = ? AND idx = ?")
+            .bind(url)
+            .bind(run_id)
+            .bind(idx)
+            .execute(&self.pool)
+            .await?;
+        ensure_lane(result.rows_affected(), run_id, idx)
+    }
+
+    // --- Squadron Lab: config key-value table (settings panel) ------------
+
+    /// Write one config key (upsert). Used by the settings panel; `api_key` is
+    /// a secret and must never be logged by callers.
+    pub async fn set_config(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        sqlx::query!(
+            "INSERT INTO config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            key,
+            value
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Read one config key (None when unset).
+    pub async fn get_config(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let row = sqlx::query!("SELECT value FROM config WHERE key = ?", key)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|row| row.value))
+    }
+
+    /// The full config map (the settings panel pre-fills from it). Runtime
+    /// (macro-free) query on purpose: trivial shape, no offline-cache entry
+    /// needed (see `set_run_n_lanes`).
+    pub async fn get_all_config(
+        &self,
+    ) -> Result<std::collections::HashMap<String, String>, StoreError> {
+        use sqlx::Row;
+        let rows = sqlx::query("SELECT key, value FROM config")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let key: Option<String> = row.try_get("key").ok().flatten();
+                let value: Option<String> = row.try_get("value").ok().flatten();
+                key.map(|key| (key, value.unwrap_or_default()))
+            })
+            .collect())
     }
 
     pub async fn set_lane_error(
@@ -1120,4 +1239,133 @@ fn ensure(rows_affected: u64, id: &str) -> Result<(), StoreError> {
 
 fn ensure_lane(rows_affected: u64, run_id: &str, idx: i64) -> Result<(), StoreError> {
     ensure(rows_affected, &format!("{run_id}/{idx}"))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)] // test code: panics on failure are the assertion mechanism
+
+    use super::*;
+
+    async fn store() -> Store {
+        let s = Store::connect_in_memory().await.unwrap();
+        s.migrate().await.unwrap();
+        s
+    }
+
+    /// Squadron Lab: the config key-value table round-trips through upsert —
+    /// the settings panel writes, the app reads; re-saving a key replaces it.
+    #[tokio::test]
+    async fn config_kv_round_trips_and_upserts() {
+        let s = store().await;
+        assert_eq!(s.get_config("base_url").await.unwrap(), None);
+        s.set_config("base_url", "http://127.0.0.1:9/v1")
+            .await
+            .unwrap();
+        assert_eq!(
+            s.get_config("base_url").await.unwrap().as_deref(),
+            Some("http://127.0.0.1:9/v1")
+        );
+        s.set_config("base_url", "http://127.0.0.1:10/v1")
+            .await
+            .unwrap();
+        assert_eq!(
+            s.get_config("base_url").await.unwrap().as_deref(),
+            Some("http://127.0.0.1:10/v1")
+        );
+        s.set_config("api_key", "secret").await.unwrap();
+        s.set_config("model", "glm-5.3-flash").await.unwrap();
+        let all = s.get_all_config().await.unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all.get("model").map(String::as_str), Some("glm-5.3-flash"));
+        assert_eq!(all.get("api_key").map(String::as_str), Some("secret"));
+    }
+
+    /// Squadron Lab chains: a chained run carries base_run_id/chain_id; plain
+    /// runs are chain roots (both NULL).
+    #[tokio::test]
+    async fn chained_run_carries_chain_linkage() {
+        let s = store().await;
+        let parent = s.create_run("parent goal", 1, 0).await.unwrap();
+        let chained = s
+            .create_chained_run("follow-up goal", 2, 1, &parent.id, "chain-1")
+            .await
+            .unwrap();
+        assert_eq!(chained.base_run_id.as_deref(), Some(parent.id.as_str()));
+        assert_eq!(chained.chain_id.as_deref(), Some("chain-1"));
+        let root = s.get_run(&parent.id).await.unwrap().unwrap();
+        assert!(root.base_run_id.is_none() && root.chain_id.is_none());
+        // The queue scan carries the linkage too.
+        let queued = s.list_queued_runs().await.unwrap();
+        assert!(queued
+            .iter()
+            .any(|r| r.id == chained.id && r.base_run_id.as_deref() == Some(parent.id.as_str())));
+    }
+
+    /// Squadron Lab: lane local paths persist (the lane's copy of the target
+    /// folder under the data root).
+    #[tokio::test]
+    async fn lane_local_path_round_trips() {
+        let s = store().await;
+        let run = s.create_run("goal", 1, 0).await.unwrap();
+        s.insert_lane(&run.id, 0, "{}").await.unwrap();
+        assert_eq!(
+            s.get_lane(&run.id, 0).await.unwrap().unwrap().local_path,
+            None
+        );
+        s.set_lane_local_path(&run.id, 0, Some("/data/runs/r1/lanes/0"))
+            .await
+            .unwrap();
+        assert_eq!(
+            s.get_lane(&run.id, 0)
+                .await
+                .unwrap()
+                .unwrap()
+                .local_path
+                .as_deref(),
+            Some("/data/runs/r1/lanes/0")
+        );
+        assert_eq!(
+            s.list_lanes(&run.id).await.unwrap()[0]
+                .local_path
+                .as_deref(),
+            Some("/data/runs/r1/lanes/0")
+        );
+        // None clears the path (self-heal re-runs re-snapshot).
+        s.set_lane_local_path(&run.id, 0, None).await.unwrap();
+        assert_eq!(
+            s.get_lane(&run.id, 0).await.unwrap().unwrap().local_path,
+            None
+        );
+    }
+
+    /// Squadron Lab: the lane's local site URL persists (the screenshot
+    /// requeue and later the lane-server lifecycle key off it).
+    #[tokio::test]
+    async fn lane_impl_url_round_trips() {
+        let s = store().await;
+        let run = s.create_run("goal", 1, 0).await.unwrap();
+        s.insert_lane(&run.id, 0, "{}").await.unwrap();
+        assert_eq!(
+            s.get_lane(&run.id, 0).await.unwrap().unwrap().impl_url,
+            None
+        );
+        s.set_lane_impl_url(&run.id, 0, Some("http://127.0.0.1:8081/"))
+            .await
+            .unwrap();
+        assert_eq!(
+            s.get_lane(&run.id, 0)
+                .await
+                .unwrap()
+                .unwrap()
+                .impl_url
+                .as_deref(),
+            Some("http://127.0.0.1:8081/")
+        );
+        s.set_lane_impl_url(&run.id, 0, None).await.unwrap();
+        assert_eq!(
+            s.get_lane(&run.id, 0).await.unwrap().unwrap().impl_url,
+            None
+        );
+    }
 }

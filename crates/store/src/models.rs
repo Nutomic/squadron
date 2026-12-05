@@ -11,6 +11,11 @@ pub struct Run {
     pub winner_lane: Option<i64>,
     pub total_cost_usd: Option<f64>,
     pub finished_at: Option<i64>,
+    /// Squadron Lab chains: the parent run a follow-up run was seeded from
+    /// (None on a chain root).
+    pub base_run_id: Option<String>,
+    /// Squadron Lab chains: the shared id grouping the whole descent.
+    pub chain_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -41,6 +46,9 @@ pub struct Lane {
     pub tokei_json: Option<String>,
     pub screenshot_path: Option<String>,
     pub screenshot_state: Option<String>,
+    /// Squadron Lab local lanes: the lane's on-disk copy of the target folder
+    /// ($SQUADRON_DATA/runs/<run_id>/lanes/<n>/).
+    pub local_path: Option<String>,
     pub console_tail: Option<String>,
     pub cost_usd: Option<f64>,
     pub error: Option<String>,

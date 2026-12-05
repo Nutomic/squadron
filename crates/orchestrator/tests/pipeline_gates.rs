@@ -1,11 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code: panics on failure are the assertion mechanism
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-
-// Serialize tests that mutate the shared mock-CLI env vars.
-static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 use orchestrator::{
     HarnessMode, PipelineConfig, PipelineCtx, RunRequest, ScreenshotQueue, SlotSemaphore, SseHub,
@@ -14,7 +10,6 @@ use orchestrator::{
 mod common;
 
 use common::wait_secs;
-use sprites_client::{SpriteClient, SpriteConfig};
 use store::Store;
 
 fn canned_impl() -> String {
@@ -47,15 +42,6 @@ async fn test_ctx(
 ) -> (Arc<PipelineCtx>, Store) {
     let store = Store::connect_in_memory().await.unwrap();
     store.migrate().await.unwrap();
-    let sprite = SpriteClient::new(SpriteConfig {
-        cli_path: option_env!("CARGO_BIN_EXE_mock-sprite-cli")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/mock-sprite-cli")
-            }),
-        command_timeout: Duration::from_secs(10),
-        ..SpriteConfig::default()
-    });
     let config = PipelineConfig {
         n_lanes: 3,
         max_running_slots: slots,
@@ -72,16 +58,13 @@ async fn test_ctx(
     let screenshots = ScreenshotQueue::with_data_dir(store.clone(), true, config.data_dir.clone());
     let ctx = Arc::new(PipelineCtx {
         store: store.clone(),
-        sprite,
         machine_llm: None,
         sse: SseHub::new(256),
         screenshots,
         config,
         slots: SlotSemaphore::new(slots),
-        harness_cache: Arc::new(orchestrator::harness::HarnessCache::new()),
         hub_registry: None,
         lane_queue: None,
-        create_throttle: std::sync::Arc::new(orchestrator::SpriteCreateThrottle::disabled()),
     });
     (ctx, store)
 }
@@ -111,12 +94,7 @@ async fn wait_run(store: &Store, run_id: &str, secs: u64) -> store::Run {
 /// carries the deadline class and no implementer summary is persisted.
 #[tokio::test(flavor = "multi_thread")]
 async fn impl_deadline_fails_lane_with_class_error() {
-    let _env = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    std::env::set_var("MOCK_SPRITE_STATE", dir.path().join("mock-state.json"));
-    std::env::set_var("MOCK_COLD_START_MS", "0");
-    std::env::set_var("MOCK_CREATE_MS", "0");
-    std::env::set_var("MOCK_EXEC_MS", "0");
 
     let (ctx, store) = test_ctx(dir.path(), 10, Duration::from_millis(300)).await;
 
@@ -130,6 +108,7 @@ async fn impl_deadline_fails_lane_with_class_error() {
             brief: "Build a 90s arcade game".to_owned(),
             n_lanes: 3,
             harness,
+            target_dir: None,
         },
     )
     .await
@@ -156,12 +135,7 @@ async fn impl_deadline_fails_lane_with_class_error() {
 /// of advancing.
 #[tokio::test(flavor = "multi_thread")]
 async fn schema_gate_rejection_fails_lane() {
-    let _env = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    std::env::set_var("MOCK_SPRITE_STATE", dir.path().join("mock-state.json"));
-    std::env::set_var("MOCK_COLD_START_MS", "0");
-    std::env::set_var("MOCK_CREATE_MS", "0");
-    std::env::set_var("MOCK_EXEC_MS", "0");
 
     let (ctx, store) = test_ctx(dir.path(), 10, Duration::from_secs(30)).await;
 
@@ -175,6 +149,7 @@ async fn schema_gate_rejection_fails_lane() {
             brief: "Build a 90s arcade game".to_owned(),
             n_lanes: 3,
             harness,
+            target_dir: None,
         },
     )
     .await
@@ -192,12 +167,7 @@ async fn schema_gate_rejection_fails_lane() {
 /// #23b: more lanes than slots must queue, not deadlock; all lanes finish.
 #[tokio::test(flavor = "multi_thread")]
 async fn slot_exhaustion_queues_lanes_and_completes() {
-    let _env = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    std::env::set_var("MOCK_SPRITE_STATE", dir.path().join("mock-state.json"));
-    std::env::set_var("MOCK_COLD_START_MS", "0");
-    std::env::set_var("MOCK_CREATE_MS", "0");
-    std::env::set_var("MOCK_EXEC_MS", "0");
 
     let (ctx, store) = test_ctx(dir.path(), 1, Duration::from_secs(30)).await;
     assert_eq!(ctx.slots.available(), 1);
@@ -212,6 +182,7 @@ async fn slot_exhaustion_queues_lanes_and_completes() {
             brief: "Build a 90s arcade game".to_owned(),
             n_lanes: 3,
             harness,
+            target_dir: None,
         },
     )
     .await
@@ -223,47 +194,43 @@ async fn slot_exhaustion_queues_lanes_and_completes() {
         assert_eq!(lane.state, "validated", "lane {:?}", lane.idx);
     }
     assert_eq!(ctx.slots.available(), 1, "permits released after the run");
-    // R3-A #1: the lane URL must be the mock's opaque-suffixed host, never the
-    // bare-name fabrication.
+    // Squadron Lab: each lane must have its own on-disk folder copy under the
+    // data root, and it must be a SEPARATE directory per lane.
     for lane in store.list_lanes(&run.id).await.unwrap() {
-        let url = lane.impl_url.clone().expect("impl_url recorded");
-        assert!(url.starts_with("https://"), "url: {url}");
-        let name = lane.sprite_name.clone().expect("sprite_name recorded");
+        let local = lane.local_path.clone().expect("local_path recorded");
+        let expected_prefix = dir
+            .path()
+            .join("data")
+            .join("runs")
+            .join(&run.id)
+            .join("lanes");
+        let path = std::path::PathBuf::from(&local);
         assert!(
-            url.starts_with(&format!("https://{name}-")),
-            "host must carry the opaque suffix, got: {url}"
+            path.starts_with(&expected_prefix),
+            "local_path must live under runs/<run>/lanes: {local}"
         );
     }
 }
 
-/// R3-A #4: harness-attributable failures (schema-gate rejection from the
-/// harness chain) get their own retry budget (= chain length) and must NOT
-/// consume `retries_per_lane`. With `retries_per_lane = 0` two failing
-/// implementer attempts are still retried through the harness budget and the
-/// third attempt succeeds — under the old shared budget the lane would have
-/// hard-failed on attempt 1 before any harness escalation.
+/// The per-lane retry budget: a transient failure (connection-flavored
+/// error) is retried IN PLACE — the lane's folder copy is kept, so state
+/// written by the failed attempt survives into the retry. A non-transient
+/// failure (deadline, schema gate) hard-fails without a retry.
 #[tokio::test(flavor = "multi_thread")]
-async fn harness_budget_is_independent_of_lane_retries() {
-    let _env = ENV_LOCK.lock().await;
+async fn transient_failure_is_retried_in_place_keeping_the_lane_folder() {
     let dir = tempfile::tempdir().unwrap();
-    std::env::set_var("MOCK_SPRITE_STATE", dir.path().join("mock-state.json"));
-    std::env::set_var("MOCK_COLD_START_MS", "0");
-    std::env::set_var("MOCK_CREATE_MS", "0");
-    std::env::set_var("MOCK_EXEC_MS", "0");
+    let (ctx, store) = test_ctx_with_retries(dir.path(), 10, Duration::from_secs(30), 1).await;
 
-    let (ctx, store) = test_ctx(dir.path(), 10, Duration::from_secs(30)).await;
-
-    // Each lane's exec runs in its persistent workdir, so a counter file there
-    // discriminates attempts: the first two echo invalid JSON (schema gate
-    // failure = harness-attributable), the third emits a valid implementer.
+    // The first attempt exits 1 with a connection-flavored error after
+    // dropping a marker file; the retry (same folder) sees the marker and
+    // emits a valid implementer answer.
     let impl_command = format!(
-        "n=$(cat impl-count 2>/dev/null || echo 0); n=$((n+1)); echo $n > impl-count; \
-         if [ $n -le 2 ]; then echo 'this is not json at all'; \
-         else echo '{}'; fi",
+        "if [ -f marker ]; then echo 1 > done-count; printf '%s' '{}'; \
+         else echo 0 > done-count; touch marker; echo connection refused >&2; exit 1; fi",
         canned_impl().replace('\'', "'\\''")
     );
     let harness = HarnessMode::Command {
-        impl_command,
+        impl_command: impl_command.to_owned(),
         val_command: format!("echo '{}'", canned_val().replace('\'', "'\\''")),
     };
     let run = orchestrator::start_run(
@@ -272,6 +239,7 @@ async fn harness_budget_is_independent_of_lane_retries() {
             brief: "Build a 90s arcade game".to_owned(),
             n_lanes: 3,
             harness,
+            target_dir: None,
         },
     )
     .await
@@ -280,45 +248,60 @@ async fn harness_budget_is_independent_of_lane_retries() {
     let final_run = wait_run(&store, &run.id, wait_secs()).await;
     assert_eq!(
         final_run.status, "judged",
-        "harness retries must carry the lane past the two gate failures"
+        "the retry must carry the lane past the transient failure"
     );
     for lane in store.list_lanes(&run.id).await.unwrap() {
         assert_eq!(lane.state, "validated", "lane {:?}", lane.idx);
-        assert!(lane.impl_summary.is_some(), "lane {:?}", lane.idx);
-        // exactly 3 attempts: 2 harness-budget retries, 0 lane retries
-        let counter = dir
-            .path()
-            .join("data")
-            .join("work")
-            .join(&run.id)
-            .join(format!("lane-{}", lane.idx))
-            .join("impl-count");
+        // The retry ran in the SAME folder copy: the marker from the failed
+        // attempt is still there, and the successful attempt counted itself.
+        let lane_dir = lane.local_path.clone().expect("local_path recorded");
+        assert!(
+            std::path::Path::new(&lane_dir).join("marker").is_file(),
+            "retry must keep the lane folder ({lane_dir})"
+        );
+        let counter = std::path::Path::new(&lane_dir).join("done-count");
         assert_eq!(
             std::fs::read_to_string(&counter).unwrap().trim(),
-            "3",
-            "lane {} must have run exactly 3 attempts via the harness budget",
+            "1",
+            "lane {} must have completed exactly once",
             lane.idx
         );
-        // the failure events name the escalation, and no lane retry was spent
+        // the failure is visible in the lane's evidence
         let events = store.list_lane_events(&run.id, lane.idx).await.unwrap();
-        let escalations = events
-            .iter()
-            .filter(|e| e.kind == "log" && e.payload.contains("harness escalation"))
-            .count();
-        assert_eq!(escalations, 2, "lane {}", lane.idx);
+        assert!(
+            events
+                .iter()
+                .any(|e| e.kind == "log" && e.payload.contains("lane attempt 1 failed")),
+            "lane {} must log the failed attempt",
+            lane.idx
+        );
     }
+}
+
+/// `test_ctx` with a custom per-lane retry budget.
+#[allow(clippy::too_many_arguments)]
+async fn test_ctx_with_retries(
+    dir: &std::path::Path,
+    slots: usize,
+    impl_deadline: Duration,
+    retries: usize,
+) -> (Arc<PipelineCtx>, Store) {
+    let (ctx, store) = test_ctx(dir, slots, impl_deadline).await;
+    let ctx = Arc::new(PipelineCtx {
+        config: PipelineConfig {
+            retries_per_lane: retries,
+            ..ctx.config.clone()
+        },
+        ..(*ctx).clone()
+    });
+    (ctx, store)
 }
 
 /// F18: with zero validated lanes there is no judge set at all — the run
 /// fails and the judge is never invoked (no run_judged lane events).
 #[tokio::test(flavor = "multi_thread")]
 async fn run_fails_without_judging_when_every_lane_fails() {
-    let _env = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    std::env::set_var("MOCK_SPRITE_STATE", dir.path().join("mock-state.json"));
-    std::env::set_var("MOCK_COLD_START_MS", "0");
-    std::env::set_var("MOCK_CREATE_MS", "0");
-    std::env::set_var("MOCK_EXEC_MS", "0");
 
     let (ctx, store) = test_ctx(dir.path(), 10, Duration::from_secs(30)).await;
 
@@ -343,6 +326,7 @@ async fn run_fails_without_judging_when_every_lane_fails() {
             brief: "Build a 90s arcade game".to_owned(),
             n_lanes: 3,
             harness,
+            target_dir: None,
         },
     )
     .await
@@ -366,12 +350,7 @@ async fn run_fails_without_judging_when_every_lane_fails() {
 /// must actually fail the lane — the gate result is no longer discarded.
 #[tokio::test(flavor = "multi_thread")]
 async fn injection_marker_fails_lane() {
-    let _env = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    std::env::set_var("MOCK_SPRITE_STATE", dir.path().join("mock-state.json"));
-    std::env::set_var("MOCK_COLD_START_MS", "0");
-    std::env::set_var("MOCK_CREATE_MS", "0");
-    std::env::set_var("MOCK_EXEC_MS", "0");
 
     // Load-tolerant impl deadline (F20): under full-suite parallel load a
     // 30s impl_deadline fired before the (instant, mock-driven) lane even
@@ -397,6 +376,7 @@ async fn injection_marker_fails_lane() {
             brief: "Build a 90s arcade game".to_owned(),
             n_lanes: 3,
             harness,
+            target_dir: None,
         },
     )
     .await
@@ -440,7 +420,8 @@ fn per_lane_command(fail_lanes: &[i64], fail_json: &str, pass_json: &str) -> Str
     let pass = pass_json.replace('\'', "'\\''");
     let patterns = fail_lanes
         .iter()
-        .map(|i| format!("*lane-{i}*"))
+        // Squadron Lab: lane workdirs are <data>/runs/<run_id>/lanes/<n>.
+        .map(|i| format!("*/lanes/{i}"))
         .collect::<Vec<_>>()
         .join("|");
     format!("case \"$PWD\" in {patterns}) echo '{fail}' ;; *) echo '{pass}' ;; esac")
@@ -451,12 +432,7 @@ fn per_lane_command(fail_lanes: &[i64], fail_json: &str, pass_json: &str) -> Str
 /// the winner can only be a passing lane.
 #[tokio::test(flavor = "multi_thread")]
 async fn validator_fail_verdict_demotes_lane_out_of_judge_set() {
-    let _env = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    std::env::set_var("MOCK_SPRITE_STATE", dir.path().join("mock-state.json"));
-    std::env::set_var("MOCK_COLD_START_MS", "0");
-    std::env::set_var("MOCK_CREATE_MS", "0");
-    std::env::set_var("MOCK_EXEC_MS", "0");
 
     let (ctx, store) = test_ctx(dir.path(), 10, Duration::from_secs(30)).await;
 
@@ -472,6 +448,7 @@ async fn validator_fail_verdict_demotes_lane_out_of_judge_set() {
             brief: "Build a 90s arcade game".to_owned(),
             n_lanes: 3,
             harness,
+            target_dir: None,
         },
     )
     .await
@@ -505,12 +482,7 @@ async fn validator_fail_verdict_demotes_lane_out_of_judge_set() {
 /// lanes stay demoted with their reports retained.
 #[tokio::test(flavor = "multi_thread")]
 async fn single_surviving_lane_is_judged_with_winner() {
-    let _env = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    std::env::set_var("MOCK_SPRITE_STATE", dir.path().join("mock-state.json"));
-    std::env::set_var("MOCK_COLD_START_MS", "0");
-    std::env::set_var("MOCK_CREATE_MS", "0");
-    std::env::set_var("MOCK_EXEC_MS", "0");
 
     let (ctx, store) = test_ctx(dir.path(), 10, Duration::from_secs(30)).await;
 
@@ -525,6 +497,7 @@ async fn single_surviving_lane_is_judged_with_winner() {
             brief: "Build a 90s arcade game".to_owned(),
             n_lanes: 3,
             harness,
+            target_dir: None,
         },
     )
     .await
@@ -558,12 +531,7 @@ async fn single_surviving_lane_is_judged_with_winner() {
 /// failed lane stays failed with its error recorded.
 #[tokio::test(flavor = "multi_thread")]
 async fn one_validated_one_failed_lane_yields_partial_status() {
-    let _env = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    std::env::set_var("MOCK_SPRITE_STATE", dir.path().join("mock-state.json"));
-    std::env::set_var("MOCK_COLD_START_MS", "0");
-    std::env::set_var("MOCK_CREATE_MS", "0");
-    std::env::set_var("MOCK_EXEC_MS", "0");
 
     let (ctx, store) = test_ctx(dir.path(), 10, Duration::from_secs(30)).await;
 
@@ -586,6 +554,7 @@ async fn one_validated_one_failed_lane_yields_partial_status() {
             brief: "Build a 90s arcade game".to_owned(),
             n_lanes: 2,
             harness,
+            target_dir: None,
         },
     )
     .await
@@ -618,12 +587,7 @@ async fn one_validated_one_failed_lane_yields_partial_status() {
 /// F27: when every lane validates the run stays `judged` (unchanged path).
 #[tokio::test(flavor = "multi_thread")]
 async fn all_lanes_validated_yields_judged_status() {
-    let _env = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    std::env::set_var("MOCK_SPRITE_STATE", dir.path().join("mock-state.json"));
-    std::env::set_var("MOCK_COLD_START_MS", "0");
-    std::env::set_var("MOCK_CREATE_MS", "0");
-    std::env::set_var("MOCK_EXEC_MS", "0");
 
     let (ctx, store) = test_ctx(dir.path(), 10, Duration::from_secs(30)).await;
 
@@ -637,6 +601,7 @@ async fn all_lanes_validated_yields_judged_status() {
             brief: "Build a 90s arcade game".to_owned(),
             n_lanes: 2,
             harness,
+            target_dir: None,
         },
     )
     .await

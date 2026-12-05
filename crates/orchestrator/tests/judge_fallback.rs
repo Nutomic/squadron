@@ -4,7 +4,6 @@
 //! local stub replays the production HTTP 400 for the flash primary image
 //! request, then controls how far the ladder gets before a verdict is produced.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,11 +14,8 @@ use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Json, Router};
 use llm_gateway::{MachineLlmClient, JUDGE_MODEL, JUDGE_TEXT_FALLBACK_MODEL};
-use orchestrator::{
-    HarnessMode, PipelineConfig, PipelineCtx, RunRequest, ScreenshotQueue, SlotSemaphore, SseHub,
-};
+use orchestrator::{HarnessMode, PipelineCtx, RunRequest};
 use serde_json::{json, Value};
-use sprites_client::{SpriteClient, SpriteConfig};
 use store::Store;
 
 mod common;
@@ -204,58 +200,20 @@ fn blocked_impl() -> String {
 
 fn per_lane_command(fail_lane: i64, fail_json: &str, pass_json: &str) -> String {
     format!(
-        "case \"$PWD\" in *lane-{fail_lane}*) echo '{}' ;; *) echo '{}' ;; esac",
+        // Squadron Lab: the lane workdir is <data>/runs/<run_id>/lanes/<n>.
+        "case \"$PWD\" in */lanes/{fail_lane}) echo '{}' ;; *) echo '{}' ;; esac",
         fail_json.replace('\'', "'\\''"),
         pass_json.replace('\'', "'\\''")
     )
 }
 
 async fn test_ctx(dir: &std::path::Path, endpoint: &str) -> (Arc<PipelineCtx>, Store) {
-    // F34: file-backed unique DB — an idle-reaped in-memory pool reopens an
-    // EMPTY database under load ("no such table: runs").
-    let store = common::migrated_store_in(dir).await;
-    let sprite = SpriteClient::new(SpriteConfig {
-        cli_path: option_env!("CARGO_BIN_EXE_mock-sprite-cli")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/mock-sprite-cli")
-            }),
-        // Load-tolerant ceiling (F34): under full-suite parallel load a mock
-        // CLI invocation can take minutes of wall time; solo these finish in
-        // milliseconds. Ceiling only — no sleeps added.
-        command_timeout: Duration::from_secs(wait_secs()),
-        ..SpriteConfig::default()
-    });
-    let config = PipelineConfig {
-        n_lanes: 2,
-        max_running_slots: 10,
-        retries_per_lane: 0,
-        test_mode: true,
-        data_dir: dir.join("data"),
-        // Load-tolerant ceilings (F34, same class as the F20 pipeline_gates
-        // fix): the mock steps are instant, but under 20-binary parallel load
-        // a 30s/15s deadline fired before output arrived, failing lanes with
-        // "deadline exceeded" and flipping the expected run status.
-        impl_deadline: Duration::from_secs(wait_secs()),
-        val_deadline: Duration::from_secs(wait_secs()),
-        judge_deadline: Duration::from_secs(wait_secs()),
-        ..PipelineConfig::default()
-    };
-    std::fs::create_dir_all(&config.data_dir).unwrap();
-    let screenshots = ScreenshotQueue::with_data_dir(store.clone(), true, config.data_dir.clone());
+    let ctx = common::test_ctx(dir, 2, 0, wait_secs(), wait_secs()).await;
     let ctx = Arc::new(PipelineCtx {
-        store: store.clone(),
-        sprite,
         machine_llm: Some(Arc::new(MachineLlmClient::new("test-key", endpoint))),
-        sse: SseHub::new(256),
-        screenshots,
-        config,
-        slots: SlotSemaphore::new(10),
-        harness_cache: Arc::new(orchestrator::harness::HarnessCache::new()),
-        hub_registry: None,
-        lane_queue: None,
-        create_throttle: Arc::new(orchestrator::SpriteCreateThrottle::disabled()),
+        ..(*ctx).clone()
     });
+    let store = ctx.store.clone();
     (ctx, store)
 }
 
@@ -273,6 +231,7 @@ async fn start(ctx: Arc<PipelineCtx>, fail_lane: Option<i64>) -> store::Run {
                 impl_command,
                 val_command: format!("echo '{}'", canned_val().replace('\'', "'\\''")),
             },
+            target_dir: None,
         },
     )
     .await
@@ -289,13 +248,6 @@ async fn wait_run(store: &Store, run_id: &str) -> store::Run {
         assert!(tokio::time::Instant::now() < deadline, "run did not finish");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-}
-
-fn env_setup(dir: &std::path::Path) {
-    std::env::set_var("MOCK_SPRITE_STATE", dir.join("mock-state.json"));
-    std::env::set_var("MOCK_COLD_START_MS", "0");
-    std::env::set_var("MOCK_CREATE_MS", "0");
-    std::env::set_var("MOCK_EXEC_MS", "0");
 }
 
 async fn assert_rung(store: &Store, run: &store::Run, label: &str) {
@@ -358,7 +310,6 @@ async fn assert_no_run_failed(store: &Store, run: &store::Run) {
 async fn primary_judge_400_uses_deepseek_text_only() {
     let _env = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    env_setup(dir.path());
     let (endpoint, stub) = spawn_stub(Failure::PrimaryImages).await;
     let (ctx, store) = test_ctx(dir.path(), &endpoint).await;
     let run = start(ctx, None).await;
@@ -461,7 +412,6 @@ async fn no_screenshots_uses_deepseek_text_only() {
 async fn all_judge_rungs_failing_still_yields_partial_with_fallback_winner() {
     let _env = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    env_setup(dir.path());
     let (endpoint, stub) = spawn_stub(Failure::AllRungs).await;
     let (ctx, store) = test_ctx(dir.path(), &endpoint).await;
     let run = start(ctx, Some(1)).await;
@@ -503,7 +453,6 @@ async fn all_judge_rungs_failing_still_yields_partial_with_fallback_winner() {
 async fn judge_errors_never_reach_the_run_failed_path() {
     let _env = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    env_setup(dir.path());
     let (endpoint, _stub) = spawn_stub(Failure::AllRungs).await;
     let (ctx, store) = test_ctx(dir.path(), &endpoint).await;
     let run = start(ctx, None).await;
@@ -527,7 +476,6 @@ async fn judge_errors_never_reach_the_run_failed_path() {
 async fn judge_output_with_injection_markers_advances_the_ladder() {
     let _env = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    env_setup(dir.path());
     let (endpoint, stub) = spawn_stub(Failure::MarkerScan).await;
     let (ctx, store) = test_ctx(dir.path(), &endpoint).await;
     let run = start(ctx, None).await;

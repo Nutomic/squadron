@@ -12,7 +12,6 @@ use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use http_body_util::BodyExt;
 use orchestrator::PipelineConfig;
-use sprites_client::SpriteClient;
 use store::Store;
 use tower::ServiceExt;
 
@@ -26,13 +25,9 @@ const MOCK_CONNECT_INFO: SocketAddr =
 async fn app() -> (axum::Router, Store) {
     let store = Store::connect_in_memory().await.unwrap();
     store.migrate().await.unwrap();
-    let state = AppState::new(
-        store.clone(),
-        SpriteClient::from_env(),
-        PipelineConfig::default(),
-    )
-    .with_static_dir(PathBuf::from(STATIC_DIR))
-    .without_pipeline();
+    let state = AppState::new(store.clone(), PipelineConfig::default())
+        .with_static_dir(PathBuf::from(STATIC_DIR))
+        .without_pipeline();
     let app = router(Arc::new(state)).layer(axum::extract::connect_info::MockConnectInfo(
         MOCK_CONNECT_INFO,
     ));

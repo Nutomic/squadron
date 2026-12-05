@@ -2,7 +2,6 @@
 resolver = "2"
 members = [
     "crates/squadron",
-    "crates/sprites-client",
     "crates/llm-gateway",
     "crates/store",
     "crates/orchestrator",
@@ -30,10 +29,6 @@ http-body-util = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 base64 = "0.22"
 tempfile = "3"
-fs2 = "0.4"
-sprites-client = { path = "crates/sprites-client" }
-llm-gateway = { path = "crates/llm-gateway" }
-prompts = { path = "crates/prompts" }
 store = { path = "crates/store" }
 
 [workspace.lints.rust]

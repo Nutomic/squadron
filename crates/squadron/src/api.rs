@@ -28,6 +28,11 @@ pub struct CreateRunBody {
     pub brief: String,
     #[serde(default)]
     pub n_lanes: Option<usize>,
+    /// Squadron Lab: the web project on disk this run iterates on (absolute
+    /// path to an existing folder). Every lane gets its own copy. Optional
+    /// for now — lanes without a target start from an empty folder copy.
+    #[serde(default)]
+    pub target_dir: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -62,6 +67,22 @@ async fn create_run(
     if let Err(e) = orchestrator::PipelineConfig::validate_n(n) {
         return Err(bad_request(&e).into_response());
     }
+    // Squadron Lab: the target folder must exist and be a directory when
+    // given (it is copied per lane before any agent runs).
+    let target_dir = match body.target_dir.as_deref() {
+        None => None,
+        Some(raw) if raw.trim().is_empty() => None,
+        Some(raw) => {
+            let path = std::path::PathBuf::from(raw.trim());
+            if !path.is_absolute() {
+                return Err(bad_request("target_dir must be absolute").into_response());
+            }
+            if !path.is_dir() {
+                return Err(bad_request("target_dir must be an existing directory").into_response());
+            }
+            Some(path)
+        }
+    };
     // Review F3 #1/#2: bounded anonymous run creation (CSRF does not apply to
     // the JSON API; the rate limits do).
     let ip = client_ip(&headers, ConnectInfo(info));
@@ -69,7 +90,7 @@ async fn create_run(
         return Err(rejected(&rejection));
     }
     let run = state
-        .start_pipeline(brief, n, state.real_harness())
+        .start_pipeline(brief, n, state.real_harness(), target_dir)
         .await
         .map_err(|e| {
             (

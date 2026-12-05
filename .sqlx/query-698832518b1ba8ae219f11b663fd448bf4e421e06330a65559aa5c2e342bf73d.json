@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT run_id, idx, variant_json, sprite_name, impl_url, state, revisions, self_heal_attempts, impl_model, impl_summary, impl_files, impl_started_at, impl_deadline, val_model, val_verdict, val_summary, val_quality, val_started_at, val_deadline, val_report_json, tarball_path, tokei_json, screenshot_path, screenshot_state, console_tail, cost_usd, error FROM lanes WHERE run_id = ? ORDER BY idx ASC",
+  "query": "SELECT run_id, idx, variant_json, sprite_name, impl_url, state, revisions, self_heal_attempts, impl_model, impl_summary, impl_files, impl_started_at, impl_deadline, val_model, val_verdict, val_summary, val_quality, val_started_at, val_deadline, val_report_json, tarball_path, tokei_json, screenshot_path, screenshot_state, local_path, console_tail, cost_usd, error FROM lanes WHERE run_id = ? AND idx = ?",
   "describe": {
     "columns": [
       {
@@ -124,23 +124,28 @@
         "type_info": "Text"
       },
       {
-        "name": "console_tail",
+        "name": "local_path",
         "ordinal": 24,
         "type_info": "Text"
       },
       {
-        "name": "cost_usd",
+        "name": "console_tail",
         "ordinal": 25,
+        "type_info": "Text"
+      },
+      {
+        "name": "cost_usd",
+        "ordinal": 26,
         "type_info": "Float"
       },
       {
         "name": "error",
-        "ordinal": 26,
+        "ordinal": 27,
         "type_info": "Text"
       }
     ],
     "parameters": {
-      "Right": 1
+      "Right": 2
     },
     "nullable": [
       false,
@@ -169,8 +174,9 @@
       true,
       true,
       true,
+      true,
       true
     ]
   },
-  "hash": "5f6835f774bde6988b13b03152eec6d96598f1ee5d12d6cfb684637d4f5d90e5"
+  "hash": "698832518b1ba8ae219f11b663fd448bf4e421e06330a65559aa5c2e342bf73d"
 }

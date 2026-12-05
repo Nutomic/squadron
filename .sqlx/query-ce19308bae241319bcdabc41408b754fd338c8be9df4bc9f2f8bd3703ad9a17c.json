@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO runs (id, brief, status, n_lanes, created_at, base_run_id, chain_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 7
+    },
+    "nullable": []
+  },
+  "hash": "ce19308bae241319bcdabc41408b754fd338c8be9df4bc9f2f8bd3703ad9a17c"
+}

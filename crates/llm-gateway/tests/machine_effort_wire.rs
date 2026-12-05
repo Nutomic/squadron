@@ -8,10 +8,8 @@
 //! override it), and the transient-error retry path. One passing path is not
 //! enough; every path must carry `reasoning_effort: "low"`.
 //!
-//! The sprite-side opencode harness has the matching guarantee
-//! (`opencode run --variant low`, tested in orchestrator), and the curl-floor
-//! recipe serializes `reasoning_effort: "low"` from its default (also
-//! asserted here via the curl command text).
+//! The lane-side agent path enforces the same guarantee through
+//! `ChatRequest::new`'s default (asserted in reasoning_effort.rs).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -153,26 +151,4 @@ async fn retry_attempts_send_low_reasoning_effort() {
         );
     }
     assert_all_bodies_low(&captured, "retry path");
-}
-
-/// The curl-floor harness path: the recipe serializes its requests (and the
-/// shell curl command the sprite runs) with the recipe's low effort default.
-#[test]
-fn curl_floor_recipe_body_sends_low_reasoning_effort() {
-    use llm_gateway::SpriteRecipe;
-    let recipe = SpriteRecipe::for_model("run-1-0", "glm-5.3-flash");
-    let request = recipe.build("system", "user");
-    assert_eq!(
-        request.reasoning_effort.as_deref(),
-        Some("low"),
-        "recipe default must be low"
-    );
-    let curl = recipe.curl_command(&request).unwrap();
-    assert!(
-        curl.contains(r#"--data '{\"reasoning_effort\":\"low\""#)
-            || curl
-                .replace('\\', "")
-                .contains("\"reasoning_effort\":\"low\""),
-        "curl command must embed reasoning_effort=low in the JSON body: {curl}"
-    );
 }

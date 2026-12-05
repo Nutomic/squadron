@@ -8,6 +8,10 @@ use crate::{ChatRequest, ChatResponse, LlmError, USER_AGENT};
 /// Env knob for the thinking effort; defaults to low.
 pub const REASONING_EFFORT_ENV: &str = "OPENCODE_REASONING_EFFORT";
 
+/// F12: stable per-run session header for OpenAI-compatible endpoints that
+/// use it for prompt-cache routing (unknown headers are ignored elsewhere).
+pub const SESSION_HEADER: &str = "x-opencode-session";
+
 /// F12: the opencode-go endpoint requires a stable `x-opencode-session` id
 /// (400 `MissingSessionID` otherwise). Machine-side calls (judge, diversity
 /// generator) use one id per run so routing and prompt caching stay warm
@@ -123,10 +127,7 @@ impl MachineLlmClient {
             ),
         ];
         if let Some(session) = session {
-            headers.push((
-                super::sprites_gateway::SESSION_HEADER.to_owned(),
-                session.to_owned(),
-            ));
+            headers.push((SESSION_HEADER.to_owned(), session.to_owned()));
         }
         super::transport::post_chat(&self.http, &self.endpoint, &headers, &request, self.timeout)
             .await

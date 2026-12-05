@@ -9,7 +9,6 @@ use axum::http::{header, Request, StatusCode};
 use futures::StreamExt;
 use http_body_util::BodyExt;
 use orchestrator::PipelineConfig;
-use sprites_client::SpriteClient;
 use store::Store;
 use tower::ServiceExt;
 
@@ -25,14 +24,17 @@ const MOCK_CONNECT_INFO: SocketAddr =
 async fn app() -> (axum::Router, Store) {
     let store = Store::connect_in_memory().await.unwrap();
     store.migrate().await.unwrap();
-    let state = AppState::new(
-        store.clone(),
-        SpriteClient::from_env(),
-        PipelineConfig::default(),
-    )
-    .with_fixtures(true)
-    .with_static_dir(PathBuf::from(STATIC_DIR))
-    .without_pipeline();
+    // Squadron Lab: an endpoint is configured, so the home page renders the
+    // launch form (not the first-start settings panel) and the machine LLM
+    // stays None (no api_key) — the deterministic fallbacks stay in play.
+    store
+        .set_config("base_url", "https://lab.local/v1/chat/completions")
+        .await
+        .unwrap();
+    let state = AppState::new(store.clone(), PipelineConfig::default())
+        .with_fixtures(true)
+        .with_static_dir(PathBuf::from(STATIC_DIR))
+        .without_pipeline();
     let app = router(Arc::new(state)).layer(axum::extract::connect_info::MockConnectInfo(
         MOCK_CONNECT_INFO,
     ));
@@ -192,7 +194,7 @@ async fn runs_table_fragment_excludes_calibration_and_single_id() {
     let run = store.create_run("brief", 2, 100).await.unwrap();
     store.insert_lane(&run.id, 0, "{}").await.unwrap();
     store
-        .start_impl(&run.id, 0, "sprite", "url", "glm-5.3-flash", 0, 0)
+        .start_impl(&run.id, 0, Some("/tmp/lane-0"), "glm-5.3-flash", 0, 0)
         .await
         .unwrap();
     store
@@ -443,8 +445,7 @@ async fn events_stream_full_state_snapshot() {
         .start_impl(
             &run.id,
             0,
-            "squadron-impl-0",
-            "https://squadron-impl-0.sprites.app",
+            Some("/tmp/lane-0"),
             "glm-5.3-flash",
             1_732_020_000_000,
             1_732_056_000_000,
@@ -559,12 +560,16 @@ async fn lane_detail_renders_sandboxed_iframe_and_plain_text_validator() {
         .start_impl(
             &run.id,
             0,
-            "squadron-impl-0",
-            "https://squadron-impl-0.sprites.app",
+            Some("/tmp/lane-0"),
             "glm-5.3-flash",
             1_732_020_000_000,
             1_732_056_000_000,
         )
+        .await
+        .unwrap();
+    // Squadron Lab: the lane's live preview addresses its LOCAL site.
+    store
+        .set_lane_impl_url(&run.id, 0, Some("http://127.0.0.1:8081/"))
         .await
         .unwrap();
     store
@@ -594,7 +599,7 @@ async fn lane_detail_renders_sandboxed_iframe_and_plain_text_validator() {
     assert!(!html.contains("allow-forms"));
     assert!(!html.contains("allow-top-navigation"));
     assert!(html.contains(r#"referrerpolicy="no-referrer""#));
-    assert!(html.contains(r#"src="https://squadron-impl-0.sprites.app""#));
+    assert!(html.contains(r#"src="http://127.0.0.1:8081/""#));
     assert!(html.contains("&lt;script&gt;"));
     assert!(!html.contains("<script>alert"));
     assert!(html.contains("Features: nice page"));
@@ -615,8 +620,7 @@ async fn lane_detail_renders_report_arrays_and_plain_quality_number() {
         .start_impl(
             &run.id,
             0,
-            "squadron-impl-0",
-            "https://squadron-impl-0.sprites.app",
+            Some("/tmp/lane-0"),
             "glm-5.3-flash",
             1_732_020_000_000,
             1_732_056_000_000,
@@ -1507,14 +1511,10 @@ async fn sse_stream_ends_for_terminal_run() {
 async fn sse_stream_ends_when_hub_reports_terminal_status() {
     let store = Store::connect_in_memory().await.unwrap();
     store.migrate().await.unwrap();
-    let state = AppState::new(
-        store.clone(),
-        SpriteClient::from_env(),
-        PipelineConfig::default(),
-    )
-    .with_fixtures(true)
-    .with_static_dir(PathBuf::from(STATIC_DIR))
-    .without_pipeline();
+    let state = AppState::new(store.clone(), PipelineConfig::default())
+        .with_fixtures(true)
+        .with_static_dir(PathBuf::from(STATIC_DIR))
+        .without_pipeline();
     let run = store
         .create_run("hub sse test", 2, 1_732_020_000_000)
         .await
@@ -1629,7 +1629,7 @@ async fn leaderboard_route_renders_with_nav_link() {
     let run = store.create_run("brief", 3, 100).await.unwrap();
     store.insert_lane(&run.id, 0, "{}").await.unwrap();
     store
-        .start_impl(&run.id, 0, "sprite", "url", "glm-5.3-flash", 0, 0)
+        .start_impl(&run.id, 0, Some("/tmp/lane-0"), "glm-5.3-flash", 0, 0)
         .await
         .unwrap();
     store

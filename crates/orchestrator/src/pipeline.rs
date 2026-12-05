@@ -3,29 +3,29 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
-use llm_gateway::{MachineLlmClient, IMPLEMENTER_MODEL, VALIDATOR_MODEL};
+use llm_gateway::MachineLlmClient;
 use prompts::{
     findings_repeat, gate_and_scan_injections, parse, CaseFulfillment, CaseFulfillmentState,
     GateOptions, ImplementerOutput, JudgeOutput, LaneJudgeContext, Role, ValidatorOutput, Verdict,
 };
 use serde_json::Value;
-use sprites_client::{ExecOptions, SpriteClient};
 use store::{now_ms, Run, Store};
 use tokio::sync::OwnedSemaphorePermit;
 
+use crate::agent::AgentInvocation;
 use crate::artifacts;
 use crate::config::{ms_after, PipelineConfig};
 use crate::decompose::{self, MAX_DECOMPOSE_CASES};
 use crate::evidence;
-use crate::harness::{self, HarnessCache};
 use crate::judge;
 use crate::lane::LaneState;
-use crate::probe;
+use crate::lane_dir;
 use crate::queue;
 use crate::screenshot::ScreenshotQueue;
 use crate::slots::SlotSemaphore;
 use crate::snapshot;
 use crate::sse::SseHub;
+use crate::util;
 
 const MAX_REVISIONS: i64 = 2;
 
@@ -44,21 +44,16 @@ enum LaneStop {
     /// self-healed.
     ReviewLoopStop(String),
     /// Hard infrastructure/harness failure after the retry budgets:
-    /// implementer budget exhausted, harness failure, sprite loss, validator
-    /// crash. Self-healable (fresh sprite + failure context re-run).
+    /// implementer budget exhausted, snapshot failure, validator crash.
+    /// Self-healable (fresh folder re-run with failure context).
     HardFail(String),
-    /// Platform resource limit on spawn (sprite-create rate limit, slot
-    /// exhaustion) after the requeue budget: a fresh sprite hits the same
-    /// platform-wide limit, so a self-heal re-run cannot help — and would
-    /// double the requeue traffic against other lanes. Never self-healed.
-    SpawnLimit(String),
 }
 
 impl LaneStop {
     fn error(&self) -> String {
         match self {
             Self::BudgetExhausted => "lane budget exhausted".to_owned(),
-            Self::ReviewLoopStop(e) | Self::HardFail(e) | Self::SpawnLimit(e) => e.clone(),
+            Self::ReviewLoopStop(e) | Self::HardFail(e) => e.clone(),
         }
     }
 }
@@ -99,11 +94,11 @@ async fn build_failure_context(
                     format!(
                         "{}: {}",
                         event.kind,
-                        harness::sanitize_excerpt(&event.payload, 300)
+                        util::sanitize_excerpt(&event.payload, 300)
                     )
                 })
                 .collect();
-            harness::tail_chars(&lines.join("\n"), 4096)
+            util::tail_chars(&lines.join("\n"), 4096)
         }
         Err(_) => String::new(),
     };
@@ -151,11 +146,6 @@ async fn stop_lane_budget(ctx: &Arc<PipelineCtx>, run_id: &str, idx: i64) -> Res
         .await;
     let _ = ctx.store.set_lane_error(run_id, idx, error).await;
     let _ = transition(ctx, run_id, idx, LaneState::Failed).await;
-    if let Ok(Some(l)) = ctx.store.get_lane(run_id, idx).await {
-        if let Some(name) = l.sprite_name {
-            let _ = ctx.sprite.destroy(&name).await;
-        }
-    }
     publish(ctx, run_id).await;
     Err(LaneStop::BudgetExhausted)
 }
@@ -163,22 +153,19 @@ async fn stop_lane_budget(ctx: &Arc<PipelineCtx>, run_id: &str, idx: i64) -> Res
 #[derive(Debug, Clone)]
 pub struct PipelineCtx {
     pub store: Store,
-    pub sprite: SpriteClient,
+    /// The machine LLM client built from the SQLite config (judge, brief
+    /// decomposition, and the step-1 agent calls). None in dev/test without
+    /// config — the judge falls back to the deterministic verdict.
     pub machine_llm: Option<Arc<MachineLlmClient>>,
     pub sse: SseHub,
     pub screenshots: ScreenshotQueue,
     pub config: PipelineConfig,
     pub slots: SlotSemaphore,
-    /// Probed-once harness chain winner, cached for the process lifetime.
-    pub harness_cache: Arc<HarnessCache>,
     pub hub_registry:
         Option<std::sync::Arc<tokio::sync::RwLock<std::collections::HashMap<String, SseHub>>>>,
     /// Wave D: the process-wide lane-slot queue. None keeps the pre-queue
     /// behavior (every run starts immediately, lanes block on the semaphore).
     pub lane_queue: Option<Arc<queue::LaneQueue>>,
-    /// F26: the process-wide sprite-create throttle (one create per
-    /// `sprite_create_spacing`, shared across every run and lane).
-    pub create_throttle: Arc<queue::SpriteCreateThrottle>,
 }
 
 impl PipelineCtx {
@@ -191,30 +178,11 @@ impl PipelineCtx {
     }
 }
 
-/// How to obtain implementer/validator outputs for a lane.
-///
-/// `Real` runs the actual harness chain inside the sprite and is the only mode
-/// used by the public API. `Command` is TEST-ONLY: it execs a fixed command that
-/// prints JSON to stdout, and must never be reachable from untrusted input.
-#[derive(Debug, Clone)]
-pub enum HarnessMode {
-    /// Real mode: attempts the opencode -> codex -> claude -> curl-loop chain.
-    Real { gateway_connector_id: String },
-    /// Test-only hook: exec `command` inside sprite; stdout must be schema-valid
-    /// JSON for the role. Never constructed from API/web input.
-    Command {
-        impl_command: String,
-        val_command: String,
-    },
-}
-
-impl Default for HarnessMode {
-    fn default() -> Self {
-        HarnessMode::Real {
-            gateway_connector_id: crate::config::DEFAULT_GATEWAY_CONNECTOR_ID.to_owned(),
-        }
-    }
-}
+// Lane execution uses the local agent seam (crate::agent): `AgentMode::Real`
+// keeps the existing LLM call structure wired to the SQLite config, and
+// `AgentMode::Command` is the test-only local fixture executor. Re-exported
+// here for the run-start API shape.
+pub use crate::agent::AgentMode as HarnessMode;
 
 #[derive(Debug, Clone)]
 pub struct RunRequest {
@@ -225,6 +193,10 @@ pub struct RunRequest {
     /// always wins when a machine LLM is available.
     pub n_lanes: usize,
     pub harness: HarnessMode,
+    /// Squadron Lab: the web project on disk this run iterates on. Every lane
+    /// gets its own copy of this folder (`lane_dir`); None leaves the lane
+    /// folder empty (later steps wire the target picker into the UI).
+    pub target_dir: Option<std::path::PathBuf>,
 }
 
 pub async fn start_run(ctx: Arc<PipelineCtx>, req: RunRequest) -> Result<Run, String> {
@@ -250,6 +222,7 @@ pub async fn start_run(ctx: Arc<PipelineCtx>, req: RunRequest) -> Result<Run, St
         &run.id,
         &cases,
         req.harness,
+        req.target_dir,
         decompose_cost,
         &decompose_log,
         truncated_from,
@@ -277,6 +250,7 @@ pub async fn start_run_cases(
     brief: &str,
     cases: Vec<Value>,
     harness: HarnessMode,
+    target_dir: Option<std::path::PathBuf>,
     decompose_cost: Option<f64>,
 ) -> Result<Run, String> {
     if cases.is_empty() {
@@ -292,7 +266,17 @@ pub async fn start_run_cases(
         let mut hubs = reg.write().await;
         hubs.insert(run.id.clone(), ctx.sse.clone());
     }
-    launch_run_cases(&ctx, &run.id, &cases, harness, decompose_cost, &[], None).await?;
+    launch_run_cases(
+        &ctx,
+        &run.id,
+        &cases,
+        harness,
+        target_dir,
+        decompose_cost,
+        &[],
+        None,
+    )
+    .await?;
     ctx.store
         .get_run(&run.id)
         .await
@@ -311,6 +295,7 @@ async fn launch_run_cases(
     run_id: &str,
     cases: &[Value],
     harness: HarnessMode,
+    target_dir: Option<std::path::PathBuf>,
     decompose_cost: Option<f64>,
     decompose_log: &[String],
     truncated_from: Option<usize>,
@@ -381,6 +366,7 @@ async fn launch_run_cases(
                         run_id: run_id.to_owned(),
                         lanes: need,
                         harness,
+                        target_dir: target_dir.clone(),
                         decompose_cost,
                     });
                     return Ok(());
@@ -407,6 +393,7 @@ async fn launch_run_cases(
                 run_id: run_id.to_owned(),
                 lanes: need,
                 harness,
+                target_dir: target_dir.clone(),
                 decompose_cost,
             });
             return Ok(());
@@ -426,6 +413,7 @@ async fn launch_run_cases(
         run_id_bg,
         lane_count,
         harness,
+        target_dir,
         decompose_cost,
         reservation,
     );
@@ -440,6 +428,7 @@ pub fn spawn_execute_run(
     run_id: String,
     lane_count: usize,
     harness: HarnessMode,
+    target_dir: Option<std::path::PathBuf>,
     decompose_cost: Option<f64>,
     reservation: Option<Vec<OwnedSemaphorePermit>>,
 ) {
@@ -448,6 +437,7 @@ pub fn spawn_execute_run(
             ctx.clone(),
             run_id.clone(),
             harness,
+            target_dir,
             decompose_cost,
             reservation,
         )
@@ -496,6 +486,7 @@ async fn execute_run(
     ctx: Arc<PipelineCtx>,
     run_id: String,
     harness: HarnessMode,
+    target_dir: Option<std::path::PathBuf>,
     decompose_cost: Option<f64>,
     reservation: Option<Vec<OwnedSemaphorePermit>>,
 ) -> Result<(), String> {
@@ -516,9 +507,10 @@ async fn execute_run(
         let ctx2 = ctx.clone();
         let run_id2 = run_id.clone();
         let harness2 = harness.clone();
+        let target_dir2 = target_dir.clone();
         let permit = reserved_permits.as_mut().and_then(|q| q.pop_front());
         handles.push(tokio::spawn(async move {
-            run_lane(ctx2, run_id2, lane.idx, harness2, permit).await
+            run_lane(ctx2, run_id2, lane.idx, harness2, target_dir2, permit).await
         }));
     }
     for h in handles {
@@ -596,16 +588,17 @@ async fn drop_hub(ctx: &PipelineCtx, run_id: &str) {
 }
 
 /// Track B (self-heal): lane execution wrapper. A lane cycle that hard-fails
-/// after the existing retry budgets (implementer budget exhausted, harness
-/// failure, sprite loss, validator crash) gets ONE self-heal attempt: destroy
-/// the old sprite, spawn fresh, and re-run the implementer phase with the
-/// failure context injected as DATA (`prompts::retry_prompt`). Budget and
-/// review-loop stops are never self-healed.
+/// after the existing retry budgets (implementer budget exhausted, snapshot
+/// failure, validator crash) gets ONE self-heal attempt: reset the lane's
+/// folder copy and re-run the implementer phase with the failure context
+/// injected as DATA (`prompts::retry_prompt`). Budget and review-loop stops
+/// are never self-healed.
 async fn run_lane(
     ctx: Arc<PipelineCtx>,
     run_id: String,
     idx: i64,
     harness: HarnessMode,
+    target_dir: Option<std::path::PathBuf>,
     mut reserved: Option<OwnedSemaphorePermit>,
 ) -> Result<(), String> {
     let mut failure_context: Option<FailureContext> = None;
@@ -620,6 +613,7 @@ async fn run_lane(
             &run_id,
             idx,
             &harness,
+            target_dir.as_deref(),
             reserved.take(),
             failure_context.as_ref(),
             lane_started_ms,
@@ -641,22 +635,17 @@ async fn run_lane(
                         now_ms(),
                         "self_heal",
                         &format!(
-                            "self-heal attempt {self_heals}: lane hard-failed, re-running the implementer phase on a fresh sprite"
+                            "self-heal attempt {self_heals}: lane hard-failed, re-running the implementer phase on a fresh folder copy"
                         ),
                     )
                     .await;
                 let _ = ctx.store.increment_lane_self_heals(&run_id, idx).await;
-                // Destroy the old sprite if any still exists (best-effort:
-                // the hard-fail path normally already destroyed it) so the
-                // fresh spawn of the re-run cannot collide on the name.
-                if let Ok(Some(l)) = ctx.store.get_lane(&run_id, idx).await {
-                    if let Some(name) = l.sprite_name {
-                        let _ = ctx.sprite.destroy(&name).await;
-                    }
-                }
                 // A recovered lane must not carry the failed attempt's error
-                // into the second run (same reset the in-loop retry uses).
+                // into the second run (same reset the in-loop retry uses), and
+                // it restarts from a FRESH folder copy: clear the stored local
+                // path so the next attempt re-snapshots the target.
                 let _ = ctx.store.set_lane_error(&run_id, idx, "").await;
+                let _ = ctx.store.set_lane_local_path(&run_id, idx, None).await;
                 failure_context = Some(build_failure_context(&ctx, &run_id, idx, &e).await);
                 publish(&ctx, &run_id).await;
             }
@@ -669,39 +658,29 @@ async fn run_lane(
 /// lane validated; Err carries how the cycle stopped. `lane_started_ms` is
 /// the run_lane entry clock, owned by the self-heal wrapper so the lane-total
 /// budget survives self-heal re-runs instead of restarting for each one.
+#[allow(clippy::too_many_arguments)] // lane cycle args mirror the phase fns
 async fn run_lane_once(
     ctx: &Arc<PipelineCtx>,
     run_id: &str,
     idx: i64,
     harness: &HarnessMode,
+    target_dir: Option<&std::path::Path>,
     mut reserved: Option<OwnedSemaphorePermit>,
     failure: Option<&FailureContext>,
     lane_started_ms: i64,
 ) -> Result<(), LaneStop> {
     let mut attempts = 0;
-    // R3-A #4: two independent retry budgets. Lane-level failures (transient
-    // infra) consume `retries_per_lane`; harness-attributable failures (probe,
-    // exec, schema gate from a broken harness) get their own budget = chain
-    // length so the chain can be walked to the curl floor without ever
-    // burning the lane retry.
+    // R3-A #4 carried over: the per-lane retry budget. Lane-level transient
+    // failures (network, timeouts, spawn errors) consume `retries_per_lane`.
     let max_lane_retries = ctx.config.retries_per_lane;
-    let max_harness_retries = harness::HARNESS_CHAIN.len();
     let mut lane_retries = 0;
-    let mut harness_retries = 0;
-    // Wave D: slot-exhaustion spawn failures (org-limit error shape) requeue
-    // the lane with backoff instead of failing it — the platform limit frees
-    // when other lanes finish. F26: sprite-create rate-limit failures (10
-    // sprites per minute) requeue too, with a full-window backoff and a
-    // tighter retry cap.
-    let mut slot_requeues = 0;
-    let mut rate_limit_requeues = 0;
     // Track A: the lane-total budget (`lane_started_ms` from run_lane entry)
     // pre-empts every new phase (implementer attempt, validator attempt,
     // revision pass) but never aborts a phase mid-flight.
 
-    // --- Implementer phase (F9): sprite creation + implementer session +
-    // 200 gate + artifacts. ONLY implementer-phase failures destroy the
-    // sprite and recreate it.
+    // --- Implementer phase: the lane's folder copy + the implementer agent
+    // run + artifacts. Local execution: no sprite is created, the lane works
+    // in its own copy of the target folder on disk.
     let phase = loop {
         if lane_budget_exhausted(lane_started_ms, ctx.config.lane_total_deadline) {
             return stop_lane_budget(ctx, run_id, idx).await;
@@ -712,6 +691,7 @@ async fn run_lane_once(
             run_id.to_owned(),
             idx,
             harness,
+            target_dir,
             reserved.take(),
             failure,
         )
@@ -719,68 +699,8 @@ async fn run_lane_once(
         match res {
             Ok(p) => break p,
             Err(e) => {
-                // F26: a sprite-create rate-limit failure requeues the lane
-                // with a full-window (>= 60s) backoff, capped — a persistent
-                // limit falls through to the failure path with a clear error.
-                if queue::is_sprite_rate_limit_error(&e)
-                    && rate_limit_requeues < queue::RATE_LIMIT_REQUEUE_MAX_ATTEMPTS
-                {
-                    rate_limit_requeues += 1;
-                    let delay = queue::rate_limit_requeue_delay(
-                        rate_limit_requeues,
-                        ctx.config.rate_limit_requeue_backoff,
-                    );
-                    let _ = ctx
-                        .store
-                        .append_lane_event(
-                            run_id,
-                            idx,
-                            now_ms(),
-                            "log",
-                            &format!(
-                                "sprite-create rate limit on spawn; requeueing lane with backoff (attempt {rate_limit_requeues}/{}, retry in {}ms): {e}",
-                                queue::RATE_LIMIT_REQUEUE_MAX_ATTEMPTS,
-                                delay.as_millis()
-                            ),
-                        )
-                        .await;
-                    ctx.notify_slots_free();
-                    tokio::time::sleep(delay).await;
-                    continue;
-                }
-                // Wave D: a slot-exhaustion spawn failure requeues the lane
-                // with a growing backoff and never counts against the retry
-                // budgets (nor fails the run) until the requeue budget runs
-                // out. The permit dropped with the failed attempt, so the
-                // slot is back in the pool for the wait.
-                if queue::is_slot_exhaustion_error(&e)
-                    && slot_requeues < queue::SLOT_REQUEUE_MAX_ATTEMPTS
-                {
-                    slot_requeues += 1;
-                    let delay =
-                        queue::slot_requeue_delay(slot_requeues, ctx.config.slot_requeue_backoff);
-                    let _ = ctx
-                        .store
-                        .append_lane_event(
-                            run_id,
-                            idx,
-                            now_ms(),
-                            "log",
-                            &format!(
-                                "slot exhaustion on spawn; requeueing lane with backoff (attempt {slot_requeues}/{}, retry in {}ms): {e}",
-                                queue::SLOT_REQUEUE_MAX_ATTEMPTS,
-                                delay.as_millis()
-                            ),
-                        )
-                        .await;
-                    ctx.notify_slots_free();
-                    tokio::time::sleep(delay).await;
-                    continue;
-                }
-                let harness_failure = is_harness_error(&e);
                 let transient = is_transient_error(&e);
-                let retry_lane = !harness_failure && transient && lane_retries < max_lane_retries;
-                let retry_harness = harness_failure && harness_retries < max_harness_retries;
+                let retry = transient && lane_retries < max_lane_retries;
                 let ts = now_ms();
                 let _ = ctx
                     .store
@@ -789,87 +709,32 @@ async fn run_lane_once(
                         idx,
                         ts,
                         "log",
-                        &format!(
-                            "lane attempt {attempts} failed{}: {e}",
-                            if harness_failure {
-                                " (harness escalation)"
-                            } else {
-                                ""
-                            }
-                        ),
+                        &format!("lane attempt {attempts} failed: {e}"),
                     )
                     .await;
                 ctx.notify_slots_free();
-                if retry_lane || retry_harness {
-                    if retry_harness {
-                        harness_retries += 1;
-                    } else {
-                        lane_retries += 1;
-                    }
-                    // #8: a retry cannot succeed while the previous sprite
-                    // still exists (deterministic name, real `sprite create`
-                    // rejects duplicates). Destroy --force it and reset the
-                    // lane so the next attempt starts clean.
-                    let sprite_name = ctx
-                        .store
-                        .get_lane(run_id, idx)
-                        .await
-                        .ok()
-                        .flatten()
-                        .and_then(|l| l.sprite_name);
-                    if let Some(name) = &sprite_name {
-                        let _ = ctx.sprite.destroy(name).await;
-                    }
+                if retry {
+                    lane_retries += 1;
+                    // A retry cannot succeed while the failed attempt's error
+                    // is still set: reset the lane so the next attempt starts
+                    // clean (same reset the self-heal wrapper uses).
                     let _ = ctx.store.set_lane_error(run_id, idx, "").await;
-                    // The harness choice may have been an install failure;
-                    // invalidate so the next attempt re-probes the chain.
-                    if let Some(name) = &sprite_name {
-                        if retry_harness {
-                            // R3-A #4: blacklist the choice this attempt used
-                            // (Fatal harness errors never blacklisted it
-                            // inside run_prompt), so the retry walks the
-                            // chain instead of re-picking the same member.
-                            if let Some(used) = ctx.harness_cache.last_used().await {
-                                ctx.harness_cache.invalidate_choice(name, used).await;
-                            } else {
-                                ctx.harness_cache.invalidate(name).await;
-                            }
-                        } else {
-                            ctx.harness_cache.invalidate(name).await;
-                        }
-                    }
                     continue;
-                } else {
-                    // hard fail / skip
-                    let _ = ctx
-                        .store
-                        .set_lane_error(run_id, idx, &lane_error_message(&e))
-                        .await;
-                    let _ = transition(ctx, run_id, idx, LaneState::Failed).await;
-                    // best-effort destroy
-                    if let Ok(Some(l)) = ctx.store.get_lane(run_id, idx).await {
-                        if let Some(name) = l.sprite_name {
-                            let _ = ctx.sprite.destroy(&name).await;
-                        }
-                    }
-                    publish(ctx, run_id).await;
-                    // Track B: hard fail — the self-heal wrapper decides
-                    // whether to attempt one fresh-sprite recovery re-run.
-                    // A spawn resource failure (rate limit / slot exhaustion)
-                    // is platform-wide: a fresh sprite hits the same limit,
-                    // so it is never self-healed.
-                    if queue::is_sprite_rate_limit_error(&e) || queue::is_slot_exhaustion_error(&e)
-                    {
-                        return Err(LaneStop::SpawnLimit(e));
-                    }
-                    return Err(LaneStop::HardFail(e));
                 }
+                // hard fail / skip
+                let _ = ctx
+                    .store
+                    .set_lane_error(run_id, idx, &lane_error_message(&e))
+                    .await;
+                let _ = transition(ctx, run_id, idx, LaneState::Failed).await;
+                publish(ctx, run_id).await;
+                // Track B: hard fail — the self-heal wrapper decides whether
+                // to attempt one fresh-folder recovery re-run.
+                return Err(LaneStop::HardFail(e));
             }
         }
     };
     let ImplPhaseOutcome {
-        sprite_name,
-        impl_url,
         impl_out,
         tarball_bytes,
     } = phase;
@@ -900,8 +765,6 @@ async fn run_lane_once(
                 ctx,
                 run_id,
                 idx,
-                &sprite_name,
-                &impl_url,
                 &impl_out,
                 tarball_bytes.as_deref(),
                 harness,
@@ -921,7 +784,7 @@ async fn run_lane_once(
                                 ts,
                                 "log",
                                 &format!(
-                                    "validator attempt {} failed; retrying in place (sprite and site kept): {e}",
+                                    "validator attempt {} failed; retrying in place (lane folder and site kept): {e}",
                                     val_retries
                                 ),
                             )
@@ -933,11 +796,10 @@ async fn run_lane_once(
                         .set_lane_error(run_id, idx, &lane_error_message(&e))
                         .await;
                     let _ = transition(ctx, run_id, idx, LaneState::Failed).await;
-                    let _ = ctx.sprite.destroy(&sprite_name).await;
                     publish(ctx, run_id).await;
                     // Track B: a validator crash after the in-place retry
                     // budget is a hard fail — self-healable via a fresh
-                    // sprite re-run.
+                    // folder re-run.
                     return Err(LaneStop::HardFail(e));
                 }
             }
@@ -1004,7 +866,6 @@ async fn run_lane_once(
                 .await;
             let _ = ctx.store.set_lane_error(run_id, idx, error).await;
             let _ = transition(ctx, run_id, idx, LaneState::Failed).await;
-            let _ = ctx.sprite.destroy(&sprite_name).await;
             publish(ctx, run_id).await;
             // Track B: a review-loop stop is a quality verdict about the work
             // (no progress / revision cap), not an infra failure — it is
@@ -1020,7 +881,6 @@ async fn run_lane_once(
             ctx,
             run_id,
             idx,
-            &sprite_name,
             &variant_json,
             &plan_rule,
             &report,
@@ -1039,10 +899,9 @@ async fn run_lane_once(
                     .set_lane_error(run_id, idx, &lane_error_message(&e))
                     .await;
                 let _ = transition(ctx, run_id, idx, LaneState::Failed).await;
-                let _ = ctx.sprite.destroy(&sprite_name).await;
                 publish(ctx, run_id).await;
-                // Track B: a crashed revision pass (harness/sprite loss) is a
-                // hard fail — self-healable via a fresh sprite re-run.
+                // Track B: a crashed revision pass is a hard fail —
+                // self-healable via a fresh folder re-run.
                 return Err(LaneStop::HardFail(e));
             }
         }
@@ -1059,236 +918,28 @@ fn is_transient_error(e: &str) -> bool {
         || l.contains("spawn")
 }
 
-/// R2-2: errors attributable to the coding-agent harness chain (agent exit,
-/// unusable schema output, curl-floor exhaustion). They escalate on retry:
-/// the failed choice is blacklisted and the next chain member is probed,
-/// within the existing per-lane retry budget.
-fn is_harness_error(e: &str) -> bool {
-    let l = e.to_lowercase();
-    l.contains("harness[") || l.contains("schema gate failed") || l.contains("curl floor")
-}
-
-/// F6: the real public 200-check, with one auth-wall recovery round. Three
-/// real runs died because the lane sprite's public routing answered 302/401/403
-/// even though the implementer had done everything right — a transient routing
-/// propagation gap must not kill an hour of agent work. When the failed probe
-/// carries an auth-wall signature (30x/401/403), re-issue
-/// `sprite config update -s <name> --url-auth public` (asserted + logged, see
-/// `assert_public_url_auth`), verify `sprite info` reports auth=public, let
-/// routing settle briefly, and re-probe exactly once. Any other failure (or a
-/// still-private URL after the retry) fails the lane as before.
-async fn ensure_public_200(
-    ctx: &Arc<PipelineCtx>,
-    run_id: &str,
-    idx: i64,
-    impl_url: &str,
-    sprite_name: &str,
-) -> Result<(), String> {
-    // Single probe before deciding: a double probe would burn the wall's
-    // one-shot response and misread a still-private URL as healthy.
-    match artifacts::fetch_public_status(impl_url, ctx.config.probe_allow_loopback).await {
-        Ok(status) if (200..300).contains(&status) => return Ok(()),
-        Ok(status) if artifacts::is_auth_wall_status(status) => {
-            let _ = ctx
-                .store
-                .append_lane_event(
-                    run_id,
-                    idx,
-                    now_ms(),
-                    "log",
-                    &format!(
-                        "200-check hit an auth wall (HTTP {status}); re-issuing url-auth public and retrying once",
-                    ),
-                )
-                .await;
-        }
-        Ok(status) => {
-            return Err(format!(
-                "implementer: live URL did not answer 200 (HTTP {status}): {impl_url}"
-            ));
-        }
-        Err(_) => {
-            return Err(format!(
-                "implementer: live URL did not answer 200: {impl_url}"
-            ));
-        }
-    }
-    // F7: the re-issue is asserted, not best-effort: the config update output
-    // is captured and logged, and `sprite info` must report auth=public
-    // before the re-probe. A config failure here fails the lane with the
-    // config error instead of a misleading 200 failure.
-    assert_public_url_auth(ctx, run_id, idx, sprite_name).await?;
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    if !artifacts::check_http_200_policy(impl_url, ctx.config.probe_allow_loopback).await {
-        return Err(format!(
-            "implementer: live URL did not answer 200 after url-auth retry: {impl_url}"
-        ));
-    }
-    Ok(())
-}
-
-/// F7: the url-auth public step is asserted, not assumed (run 5, lane 0 died
-/// silently here). Issue `sprite config update -s <name> --url-auth public`,
-/// capturing and logging stdout+stderr to lane_events (kind="log",
-/// sanitized); on non-zero exit or empty output, retry up to
-/// `URL_AUTH_ATTEMPTS` times with backoff (1s/3s), each attempt logged.
-/// Authoritative verification then parses the `Auth:` field from
-/// `sprite info`: the lane only proceeds when it reads `public` (the parsed
-/// value is logged too). If it is still not public after the retries, the
-/// lane fails EARLY with a clear error naming the config failure — before
-/// any implementer session is launched, so an hour of agent work is never
-/// spent on a sprite that can never pass the 200-check.
-const URL_AUTH_ATTEMPTS: usize = 3;
-
-async fn assert_public_url_auth(
-    ctx: &PipelineCtx,
-    run_id: &str,
-    idx: i64,
-    sprite_name: &str,
-) -> Result<(), String> {
-    let backoffs = [Duration::from_secs(1), Duration::from_secs(3)];
-    let mut last_detail = "no attempt completed".to_owned();
-    for attempt in 1..=URL_AUTH_ATTEMPTS {
-        last_detail = update_and_verify_public_auth(ctx, run_id, idx, sprite_name, attempt).await;
-        if last_detail.is_empty() {
-            return Ok(());
-        }
-        if attempt < URL_AUTH_ATTEMPTS {
-            tokio::time::sleep(backoffs[attempt - 1]).await;
-        }
-    }
-    Err(format!(
-        "url-auth: sprite {sprite_name} still not public after {URL_AUTH_ATTEMPTS} attempts ({last_detail})"
-    ))
-}
-
-/// One round of `config update` + `sprite info` verification. Returns an
-/// empty string on verified success, otherwise a short failure detail that
-/// names what went wrong (config update exit/output or the parsed Auth
-/// value). Every step is logged to lane_events, sanitized: CLI output is
-/// untrusted text.
-async fn update_and_verify_public_auth(
-    ctx: &PipelineCtx,
-    run_id: &str,
-    idx: i64,
-    sprite_name: &str,
-    attempt: usize,
-) -> String {
-    let config = match ctx.sprite.set_url_auth_public(sprite_name).await {
-        Ok(out) => {
-            let mut combined = format!("stdout={}", out.stdout.trim());
-            if !out.stderr.trim().is_empty() {
-                combined.push_str(&format!(" stderr={}", out.stderr.trim()));
-            }
-            let _ = ctx
-                .store
-                .append_lane_event(
-                    run_id,
-                    idx,
-                    now_ms(),
-                    "log",
-                    &format!(
-                        "url-auth config update attempt {attempt} exit={}: {}",
-                        out.exit_code,
-                        harness::sanitize_excerpt(&combined, 300)
-                    ),
-                )
-                .await;
-            if out.stdout.trim().is_empty() && out.stderr.trim().is_empty() {
-                // Empty output: success is unprovable. The `sprite info`
-                // verification below still runs, but the attempt is treated
-                // as failed for the retry decision.
-                return format!("config update attempt {attempt} produced no output");
-            }
-            out
-        }
-        Err(e) => {
-            let _ = ctx
-                .store
-                .append_lane_event(
-                    run_id,
-                    idx,
-                    now_ms(),
-                    "log",
-                    &format!(
-                        "url-auth config update attempt {attempt} failed: {}",
-                        harness::sanitize_excerpt(&e.to_string(), 300)
-                    ),
-                )
-                .await;
-            return format!("config update attempt {attempt} failed: {e}");
-        }
-    };
-    // Authoritative verification: the parsed `Auth:` value decides, not the
-    // config update's own output.
-    match ctx.sprite.auth(sprite_name).await {
-        Ok(auth) if auth.eq_ignore_ascii_case("public") => {
-            let _ = ctx
-                .store
-                .append_lane_event(
-                    run_id,
-                    idx,
-                    now_ms(),
-                    "log",
-                    &format!(
-                        "url-auth public verified via sprite info (auth={auth}, config exit={})",
-                        config.exit_code
-                    ),
-                )
-                .await;
-            String::new()
-        }
-        Ok(auth) => {
-            let _ = ctx
-                .store
-                .append_lane_event(
-                    run_id,
-                    idx,
-                    now_ms(),
-                    "log",
-                    &format!("sprite info auth={auth} after config update attempt {attempt}"),
-                )
-                .await;
-            format!("sprite info auth={auth} after config update attempt {attempt}")
-        }
-        Err(e) => {
-            let _ = ctx
-                .store
-                .append_lane_event(
-                    run_id,
-                    idx,
-                    now_ms(),
-                    "log",
-                    &format!(
-                        "sprite info verification failed after config update attempt {attempt}: {}",
-                        harness::sanitize_excerpt(&e.to_string(), 300)
-                    ),
-                )
-                .await;
-            format!("sprite info verification failed: {e}")
-        }
-    }
-}
-
 /// Outcome of the implementer phase: everything the validator phase needs
 /// (F9 phase split — validator failures must not touch any of it).
 struct ImplPhaseOutcome {
-    sprite_name: String,
-    impl_url: String,
     impl_out: ImplRunResult,
-    /// F10: the bytes of the SAME source.tar.gz the orchestrator pulled at
+    /// F10 carried over: the bytes of the SAME source.tar.gz collected at
     /// lane completion (user download artifact) — the validator's evidence
     /// is derived from it, never from a second file-collection pass. None =
-    /// the artifact pull failed (evidence degrades explicitly).
+    /// the artifact collection failed (evidence degrades explicitly).
     tarball_bytes: Option<Vec<u8>>,
 }
 
+/// The implementer phase, locally: the lane's own copy of the target folder
+/// is materialized (snapshot once per lane), then the implementer agent runs
+/// inside it. No sprite is created and nothing is ever served publicly; the
+/// lane's site (if any) addresses 127.0.0.1 later.
 #[allow(clippy::too_many_arguments)] // phase fn mirrors the pipeline's call shape
 async fn run_implementer_phase(
     ctx: Arc<PipelineCtx>,
     run_id: String,
     idx: i64,
     harness: &HarnessMode,
+    target_dir: Option<&std::path::Path>,
     reserved: Option<OwnedSemaphorePermit>,
     failure: Option<&FailureContext>,
 ) -> Result<ImplPhaseOutcome, String> {
@@ -1300,58 +951,20 @@ async fn run_implementer_phase(
     };
     transition(&ctx, &run_id, idx, LaneState::Creating).await?;
 
-    let lane = ctx
+    // --- The lane's folder copy: one snapshot of the target folder per lane,
+    // reused by retries (prior work kept) and re-snapshotted by self-heal
+    // (the wrapper clears the stored path first).
+    let lane_dir_path = lane_dir::lane_dir(&ctx.config.data_dir, &run_id, idx);
+    let lane_dir_str = lane_dir_path.to_string_lossy().into_owned();
+    let existing = ctx
         .store
         .get_lane(&run_id, idx)
         .await
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("lane {idx} missing"))?;
-    let variant_json = lane.variant_json.clone();
-
-    let sprite_name = lane_sprite_name(&run_id, idx);
-    // F26: space sprite creates across the whole process (at most one per
-    // `sprite_create_spacing`, 7s in production) so a parallel-lane burst
-    // stays under the platform's 10-per-minute org rate limit in normal
-    // operation.
-    ctx.create_throttle.acquire().await;
-    // create sprite; if a stale sprite still holds the deterministic name,
-    // destroy --force it once and retry the create. Wave D: an org-limit
-    // (slot-exhaustion) spawn failure is NOT a stale-name problem — it
-    // requeues the lane with backoff (run_lane) instead of retrying or
-    // failing. F26: the rate-limit shape requeues the same way, with a
-    // full-window backoff and a tighter cap.
-    if let Err(e) = ctx.sprite.create(&sprite_name).await {
-        let e = e.to_string();
-        if queue::is_sprite_rate_limit_error(&e) {
-            let _ = ctx
-                .store
-                .append_lane_event(
-                    &run_id,
-                    idx,
-                    now_ms(),
-                    "log",
-                    &format!("create refused by rate limit; requeueing lane: {e}"),
-                )
-                .await;
-            // the permit drops with the return: the slot goes back to the
-            // pool while the lane waits out its requeue backoff
-            return Err(format!("sprite rate limit: {e}"));
-        }
-        if queue::is_slot_exhaustion_error(&e) {
-            let _ = ctx
-                .store
-                .append_lane_event(
-                    &run_id,
-                    idx,
-                    now_ms(),
-                    "log",
-                    &format!("create refused by org limit; requeueing lane: {e}"),
-                )
-                .await;
-            // the permit drops with the return: the slot goes back to the
-            // pool while the lane waits out its requeue backoff
-            return Err(format!("slot exhaustion: {e}"));
-        }
+        .ok_or_else(|| format!("lane {idx} missing"))?
+        .local_path;
+    let snapshot_fresh = existing.as_deref().map(str::trim).unwrap_or("").is_empty();
+    if snapshot_fresh {
         let _ = ctx
             .store
             .append_lane_event(
@@ -1359,86 +972,72 @@ async fn run_implementer_phase(
                 idx,
                 now_ms(),
                 "log",
-                &format!("create failed ({e}); destroying stale sprite and retrying"),
+                "lane folder: copying the target folder (one copy per lane)",
             )
             .await;
-        let _ = ctx.sprite.destroy(&sprite_name).await;
-        // F26: the retry create is throttled like the first one.
-        ctx.create_throttle.acquire().await;
-        ctx.sprite
-            .create(&sprite_name)
+        match target_dir {
+            Some(target) => {
+                lane_dir::snapshot_target(target, &lane_dir_path)
+                    .await
+                    .map_err(|e| format!("lane snapshot: {e}"))?;
+            }
+            None => {
+                tokio::fs::create_dir_all(&lane_dir_path)
+                    .await
+                    .map_err(|e| format!("lane dir: {e}"))?;
+            }
+        }
+        ctx.store
+            .set_lane_local_path(&run_id, idx, Some(&lane_dir_str))
             .await
             .map_err(|e| e.to_string())?;
+        let _ = ctx
+            .store
+            .append_lane_event(
+                &run_id,
+                idx,
+                now_ms(),
+                "log",
+                &format!("lane folder ready: {lane_dir_str}"),
+            )
+            .await;
+    } else {
+        let _ = ctx
+            .store
+            .append_lane_event(
+                &run_id,
+                idx,
+                now_ms(),
+                "log",
+                "lane folder: reusing the existing folder copy (retry keeps prior work)",
+            )
+            .await;
     }
-    // R3-A #2 / F7: url-auth public is scoped to the sprite (-s <name>) and
-    // is ASSERTED here, before the implementer session is launched: the
-    // config update is retried with captured output, and `sprite info` must
-    // report auth=public. A private URL can never pass the 200-check, serve
-    // the validator, or be iframed, so failing early (with a clear error
-    // naming the config failure) beats silently spending the implementer
-    // hour on a dead lane. The sprite name is only persisted by start_impl
-    // (which we never reach on this path), so destroy it here — a leaked
-    // sprite is a billable resource.
-    if let Err(e) = assert_public_url_auth(&ctx, &run_id, idx, &sprite_name).await {
-        let _ = ctx.sprite.destroy(&sprite_name).await;
-        return Err(e);
-    }
-    // R3-A #1: the real host carries an opaque platform suffix; parse it from
-    // `sprite info` instead of fabricating `https://{name}.sprites.app`.
-    let impl_url = ctx
-        .sprite
-        .url(&sprite_name)
-        .await
-        .map_err(|e| format!("sprite url: {e}"))?;
 
     let started = now_ms();
     let deadline = ms_after(started, ctx.config.impl_deadline);
-    let model = IMPLEMENTER_MODEL.to_owned(); // pinned: every impl lane glm-5.3-flash
+    let model = ctx.config.impl_model.clone();
     ctx.store
-        .start_impl(
-            &run_id,
-            idx,
-            &sprite_name,
-            &impl_url,
-            &model,
-            started,
-            deadline,
-        )
+        .start_impl(&run_id, idx, Some(&lane_dir_str), &model, started, deadline)
         .await
         .map_err(|e| e.to_string())?;
     transition(&ctx, &run_id, idx, LaneState::Running).await?;
     publish(&ctx, &run_id).await;
 
-    // Wave D: worker progress probes — a separate short `sprite exec` every
-    // probe_interval (best-effort telemetry; never the lane's own
-    // harness/gateway session). Sleeps first, so the first probe lands after
-    // the sprite warmup. Test mode without a canned probe command skips the
-    // loop (it would otherwise point a live curl at the real gateway).
-    if !ctx.config.test_mode || ctx.config.probe_command.is_some() {
-        let probe_ctx = ctx.clone();
-        let probe_run = run_id.clone();
-        let probe_sprite = sprite_name.clone();
-        tokio::spawn(probe::probe_loop(
-            probe_ctx,
-            probe_run,
-            idx,
-            probe_sprite,
-            started,
-            deadline,
-        ));
-    }
-
-    // run implementer harness (deadline enforced)
+    // Run the implementer agent (deadline enforced).
     let plan_rule =
         prompts::planning_first_rule(&queue::plan_until_label(started, ctx.config.impl_deadline));
-    let prompt = impl_prompt_for(&variant_json, &plan_rule, failure)?;
+    let prompt = impl_prompt_for(
+        &variant_json_for(&ctx, &run_id, idx).await?,
+        &plan_rule,
+        failure,
+    )?;
     let impl_result = tokio::time::timeout(
         ctx.config.impl_deadline,
         run_implementer(
             &ctx,
             &run_id,
             idx,
-            &sprite_name,
             &model,
             &prompt,
             Role::Implementer,
@@ -1446,7 +1045,7 @@ async fn run_implementer_phase(
         ),
     )
     .await;
-    // slot freed after implementer session ends (sprite warm)
+    // slot freed after the agent run ends
     drop(permit);
     ctx.notify_slots_free();
     let _ = ctx
@@ -1463,8 +1062,8 @@ async fn run_implementer_phase(
         .finish_impl(&run_id, idx, &impl_out.summary, impl_out.files as i64)
         .await
         .map_err(|e| e.to_string())?;
-    // R3-A #5: unknown cost stays NULL in the store (rendered as "—"); only
-    // known costs are persisted and sparklined.
+    // R3-A #5 carried over: unknown cost stays NULL in the store (rendered as
+    // "—"); only known costs are persisted and sparklined.
     if let Some(cost) = impl_out.cost_usd {
         ctx.store.add_lane_cost(&run_id, idx, cost).await.ok();
     }
@@ -1478,45 +1077,23 @@ async fn run_implementer_phase(
             &format!("impl run_command: {}", impl_out.run_command),
         )
         .await;
-    // F30: the run_command also travels as its own typed event
-    // (kind="run_command") so lazy lane revival can restart the detached
-    // server from the stored command instead of re-parsing log lines.
+    // The run_command also travels as its own typed event so the lane-server
+    // lifecycle (a later step) can restart the site from the stored command.
     let _ = ctx
         .store
         .append_lane_event(&run_id, idx, now_ms(), "run_command", &impl_out.run_command)
         .await;
-
-    // #10: the sprite URL must answer with 200 before the lane can be Done.
-    // Test mode uses fake URLs, so the probe is skipped to stay deterministic;
-    // the 127.0.0.1 self-probe fallback is gone (a passing orchestrator is not
-    // a passing lane). F2: the probe is SSRF-safe (shared net.rs machinery);
-    // the loopback escape is config-driven and test-only.
-    if !ctx.config.test_mode {
-        ensure_public_200(&ctx, &run_id, idx, &impl_url, &sprite_name).await?;
-    }
     transition(&ctx, &run_id, idx, LaneState::Done).await?;
     publish(&ctx, &run_id).await;
 
-    // artifacts at lane completion (after impl, before validation).
-    // Real mode pulls them FROM the sprite (`sprite exec` tar + tokei);
-    // test mode collects the local lane workdir to stay deterministic.
-    let artifacts_dir = artifacts::lane_artifacts_dir(&ctx.config, &run_id, idx);
+    // Artifacts at lane completion (after impl, before validation): collected
+    // locally from the lane's folder copy — no sprite pull anymore.
     let console_tail = impl_out.console_tail.clone();
-    let collected = if ctx.config.test_mode {
-        let workdir = lane_workdir(&ctx, &run_id, idx);
-        artifacts::collect_artifacts(&ctx.config, &run_id, idx, &workdir, &console_tail).await
-    } else {
-        artifacts::collect_artifacts_from_sprite(
-            &ctx.sprite,
-            &sprite_name,
-            &sprite_workdir(&run_id, idx),
-            &artifacts_dir,
-            &console_tail,
-        )
-        .await
-    };
-    // F10: the pulled tarball's bytes feed the validator's evidence — read
-    // them back from the one artifact so every consumer shares it.
+    let collected =
+        artifacts::collect_artifacts(&ctx.config, &run_id, idx, &lane_dir_path, &console_tail)
+            .await;
+    // F10 carried over: the tarball's bytes feed the validator's evidence —
+    // read them back from the one artifact so every consumer shares it.
     let tarball_bytes = match &collected {
         Ok((tarball_path, ..)) => tokio::fs::read(tarball_path).await.ok(),
         Err(_) => None,
@@ -1525,8 +1102,9 @@ async fn run_implementer_phase(
         let files_store = files_n.or(Some(impl_out.files as i64));
         let _ = ctx
             .store
-            // F1: the screenshot columns are owned by the queue; a pre-render
-            // made during the long impl session must survive completion.
+            // F1 carried over: the screenshot columns are owned by the queue;
+            // a pre-render made during the long impl session must survive
+            // completion.
             .set_artifacts(&run_id, idx, &tarball, &tokei_json, &console_tail)
             .await;
         if let Some(f) = files_store {
@@ -1544,16 +1122,22 @@ async fn run_implementer_phase(
             .await;
     }
 
-    // #28: checkpoint the sprite after the implementer is done, before
-    // validation, so validation/retries can restart from a known state.
-    let _ = ctx.sprite.checkpoint(&sprite_name).await;
-
     Ok(ImplPhaseOutcome {
-        sprite_name,
-        impl_url,
         impl_out,
         tarball_bytes,
     })
+}
+
+/// The lane's persisted variant (case) JSON — read fresh so retries see the
+/// row's current value.
+async fn variant_json_for(ctx: &PipelineCtx, run_id: &str, idx: i64) -> Result<String, String> {
+    let lane = ctx
+        .store
+        .get_lane(run_id, idx)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("lane {idx} missing"))?;
+    Ok(lane.variant_json)
 }
 
 #[allow(clippy::too_many_arguments)] // phase fn mirrors the pipeline's call shape
@@ -1561,8 +1145,6 @@ async fn run_validator_phase(
     ctx: &PipelineCtx,
     run_id: &str,
     idx: i64,
-    sprite_name: &str,
-    impl_url: &str,
     impl_out: &ImplRunResult,
     tarball_bytes: Option<&[u8]>,
     harness: &HarnessMode,
@@ -1571,9 +1153,9 @@ async fn run_validator_phase(
     let _val_permit = ctx.slots.acquire().await;
     let val_started = now_ms();
     let val_deadline = ms_after(val_started, ctx.config.val_deadline);
-    // Wave A pinning: the reviewer is deepseek-v4.1-flash — a different model
-    // than the implementer (glm-5.3-flash), never same-model self-review.
-    let val_model = VALIDATOR_MODEL.to_owned();
+    // A separate validator model from the implementer — same-model
+    // self-review is a rubber stamp (config key `validator_model`).
+    let val_model = ctx.config.validator_model.clone();
     ctx.store
         .start_validation(run_id, idx, &val_model, val_started, val_deadline)
         .await
@@ -1586,16 +1168,7 @@ async fn run_validator_phase(
 
     let val_result = tokio::time::timeout(
         ctx.config.val_deadline,
-        run_validator(
-            ctx,
-            run_id,
-            idx,
-            sprite_name,
-            impl_url,
-            &impl_out.summary,
-            tarball_bytes,
-            harness,
-        ),
+        run_validator(ctx, run_id, idx, &impl_out.summary, tarball_bytes, harness),
     )
     .await;
     drop(_val_permit);
@@ -1686,130 +1259,46 @@ fn revision_impl_prompt_for(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // phase fn mirrors the pipeline's call shape
 async fn run_implementer(
     ctx: &PipelineCtx,
     run_id: &str,
     idx: i64,
-    sprite_name: &str,
     model: &str,
     prompt: &prompts::Prompt,
     role: Role,
     harness: &HarnessMode,
 ) -> Result<ImplRunResult, String> {
-    let mut used_choice: Option<harness::HarnessChoice> = None;
-    let (stdout, harness_cost) = match harness {
-        HarnessMode::Command { impl_command, .. } => {
-            let workdir = lane_workdir(ctx, run_id, idx);
-            let _ = std::fs::create_dir_all(&workdir);
-            let opts = ExecOptions::default()
-                .with_dir(&workdir)
-                .with_timeout(ctx.config.impl_deadline);
-            let out = ctx
-                .sprite
-                .exec(sprite_name, impl_command, &opts)
-                .await
-                .map_err(|e| format!("implementer exec: {e}"))?;
-            // Test-only canned command: it provably makes no model calls, so
-            // zero is the true cost, not a fabrication.
-            (out.stdout, Some(0.0))
-        }
-        HarnessMode::Real { .. } => {
-            let session = match role {
-                Role::Revision => format!("{run_id}-{idx}-rev"),
-                _ => format!("{run_id}-{idx}"),
-            };
-            let recipe = llm_gateway::SpriteRecipe::for_model(session, model.to_owned());
-            let connector_env = (
-                "OPENCODE_GATEWAY_CONNECTOR".to_owned(),
-                ctx.config.gateway_connector_id.clone(),
-            );
-            let run = match harness::run_prompt(
-                &ctx.harness_cache,
-                &ctx.sprite,
-                sprite_name,
-                harness::HarnessPrompt {
-                    system: &prompt.system,
-                    user: &prompt.user,
-                    recipe: &recipe,
-                    timeout: ctx.config.impl_deadline,
-                    connector_env: Some(connector_env),
-                    workdir: Some(&sprite_workdir(run_id, idx)),
-                    role,
-                    retry_backoff: harness::GATEWAY_BACKOFF_BASE,
-                },
-            )
-            .await
-            {
-                Ok(run) => run,
-                // Failure round: the failed attempt's captured stdout tail is
-                // logged too, so a 0-byte capture is visible in the evidence.
-                // F17: the transient-gateway retry lines are logged first so
-                // the evidence shows each backoff attempt with its number.
-                Err(f) => {
-                    if let Some(attempt) = &f.last {
-                        for line in &attempt.retry_log {
-                            let _ = ctx
-                                .store
-                                .append_lane_event(run_id, idx, now_ms(), "log", line)
-                                .await;
-                        }
-                        let _ = ctx
-                            .store
-                            .append_lane_event(
-                                run_id,
-                                idx,
-                                now_ms(),
-                                "log",
-                                &harness_tail_log(attempt),
-                            )
-                            .await;
-                    }
-                    return Err(format!("implementer: {}", f.msg));
-                }
-            };
-            // F17: transient-gateway retries that preceded the success are
-            // part of the run's evidence.
-            for line in &run.retry_log {
-                let _ = ctx
-                    .store
-                    .append_lane_event(run_id, idx, now_ms(), "log", line)
-                    .await;
-            }
-            let _ = ctx
-                .store
-                .append_lane_event(
-                    run_id,
-                    idx,
-                    now_ms(),
-                    "log",
-                    &format!("harness choice: {}", run.choice.as_str()),
-                )
-                .await;
-            // Failure round: the captured stdout tail is logged even on
-            // success so a 0-byte capture shows up in the tail evidence.
-            let _ = ctx
-                .store
-                .append_lane_event(run_id, idx, now_ms(), "log", &harness_tail_log(&run))
-                .await;
-            used_choice = Some(run.choice);
-            // R2 finding 3 / R3-A #5: the gateway-reported cost travels with
-            // the run; an unknown cost stays None (never fabricated to 0.00).
-            let cost = harness_cost_of(&run);
-            (run.output, cost)
-        }
+    // The lane's on-disk folder copy is the agent's workdir.
+    let workdir = lane_local_path(ctx, run_id, idx).await?;
+    let invocation = AgentInvocation {
+        mode: harness,
+        role,
+        llm: ctx.machine_llm.as_deref(),
+        model,
+        prompt,
+        workdir: &workdir,
+        timeout: ctx.config.impl_deadline,
     };
-    let stdout = stdout.trim().to_string();
+    let out = invocation
+        .run()
+        .await
+        .map_err(|e| format!("implementer: {e}"))?;
+    let _ = ctx
+        .store
+        .append_lane_event(
+            run_id,
+            idx,
+            now_ms(),
+            "log",
+            &agent_output_tail_log(role, &out.stdout),
+        )
+        .await;
+    let stdout = out.stdout.trim().to_string();
     let (parsed, markers) =
         match gate_last_json::<ImplementerOutput>(role, &stdout, &GateOptions::default()) {
             Ok(v) => v,
             Err(e) => {
-                // R2-2: a schema-gate failure is harness-attributable (the agent
-                // produced unusable output); blacklist the choice so the retry
-                // probes the next chain member within the harness budget.
-                if let Some(c) = used_choice {
-                    ctx.harness_cache.invalidate_choice(sprite_name, c).await;
-                }
                 return Err(format!(
                     // the raw agent output is untrusted data: name the gate failure
                     // and its size, never echo the payload itself
@@ -1853,9 +1342,39 @@ async fn run_implementer(
         summary: parsed.summary,
         files: parsed.files,
         run_command: parsed.run_command,
-        cost_usd: harness_cost,
+        cost_usd: out.cost_usd,
         console_tail: tail_4k(&stdout),
     })
+}
+
+/// The lane's on-disk folder copy (the agent workdir), from the DB row.
+async fn lane_local_path(ctx: &PipelineCtx, run_id: &str, idx: i64) -> Result<PathBuf, String> {
+    let path = ctx
+        .store
+        .get_lane(run_id, idx)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("lane {idx} missing"))?
+        .local_path
+        .unwrap_or_default();
+    if path.trim().is_empty() {
+        return Err("lane has no local folder copy".to_owned());
+    }
+    Ok(PathBuf::from(path))
+}
+
+/// Failure/success round (agent output capture): the LAST ~10KB of the agent
+/// output goes into lane_events as kind="log", so a 0-byte capture is visible
+/// in the tail evidence instead of leaving an undiagnosable "error said
+/// nothing else". Control characters are stripped with the shared sanitizer;
+/// the payload is untrusted agent output.
+fn agent_output_tail_log(role: Role, output: &str) -> String {
+    let tail = util::sanitize_excerpt(&util::tail_chars(output, 10_240), 10_240);
+    format!(
+        "agent[{}] output ({} bytes) tail: {tail}",
+        role.as_str(),
+        output.len()
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1863,7 +1382,6 @@ async fn run_revision_pass(
     ctx: &PipelineCtx,
     run_id: &str,
     idx: i64,
-    sprite_name: &str,
     variant_json: &str,
     plan_rule: &str,
     report: &ValidatorOutput,
@@ -1886,19 +1404,10 @@ async fn run_revision_pass(
         .await;
     transition(ctx, run_id, idx, LaneState::Running).await?;
 
-    let model = IMPLEMENTER_MODEL.to_owned();
+    let model = ctx.config.impl_model.clone();
     let impl_result = tokio::time::timeout(
         ctx.config.impl_deadline,
-        run_implementer(
-            ctx,
-            run_id,
-            idx,
-            sprite_name,
-            &model,
-            &prompt,
-            Role::Revision,
-            harness,
-        ),
+        run_implementer(ctx, run_id, idx, &model, &prompt, Role::Revision, harness),
     )
     .await;
     drop(_rev_permit);
@@ -1921,21 +1430,11 @@ async fn run_revision_pass(
         .await;
     transition(ctx, run_id, idx, LaneState::Done).await?;
 
-    let artifacts_dir = artifacts::lane_artifacts_dir(&ctx.config, run_id, idx);
+    // Artifacts collected locally from the lane's folder copy.
     let console_tail = impl_out.console_tail.clone();
-    let collected = if ctx.config.test_mode {
-        let workdir = lane_workdir(ctx, run_id, idx);
-        artifacts::collect_artifacts(&ctx.config, run_id, idx, &workdir, &console_tail).await
-    } else {
-        artifacts::collect_artifacts_from_sprite(
-            &ctx.sprite,
-            sprite_name,
-            &sprite_workdir(run_id, idx),
-            &artifacts_dir,
-            &console_tail,
-        )
-        .await
-    };
+    let workdir = lane_local_path(ctx, run_id, idx).await?;
+    let collected =
+        artifacts::collect_artifacts(&ctx.config, run_id, idx, &workdir, &console_tail).await;
     let tarball_bytes = match &collected {
         Ok((tarball_path, ..)) => tokio::fs::read(tarball_path).await.ok(),
         Err(_) => None,
@@ -1979,133 +1478,71 @@ async fn run_validator(
     ctx: &PipelineCtx,
     run_id: &str,
     idx: i64,
-    sprite_name: &str,
-    impl_url: &str,
     impl_summary: &str,
     tarball_bytes: Option<&[u8]>,
     harness: &HarnessMode,
 ) -> Result<ValRunResult, String> {
-    let mut used_choice: Option<harness::HarnessChoice> = None;
-    let (stdout, harness_cost) = match harness {
-        HarnessMode::Command { val_command, .. } => {
-            let workdir = lane_workdir(ctx, run_id, idx);
-            let _ = std::fs::create_dir_all(&workdir);
-            let opts = ExecOptions::default()
-                .with_dir(&workdir)
-                .with_timeout(ctx.config.val_deadline);
-            let out = ctx
-                .sprite
-                .exec(sprite_name, val_command, &opts)
-                .await
-                .map_err(|e| format!("validator exec: {e}"))?;
-            // Test-only canned command: no model calls, zero is the true cost.
-            (out.stdout, Some(0.0))
-        }
-        HarnessMode::Real { .. } => {
-            // Real mode: run the real validator report prompt through the
-            // harness against the actual code in the lane workdir and the
-            // live site. Never fabricate a verdict. F9/F10: the validator's
-            // evidence is derived by the orchestrator from the SAME
-            // source.tar.gz pulled at lane completion (file list, key-file
-            // excerpts — entry HTML, main sources, config) plus a live HTTP
-            // probe of the public URL, all embedded as DATA. The curl-floor
-            // validator has no shell, and a validator without evidence
-            // writes junk verdicts (run 7) or fails on unverified claims
-            // (run 8 — src/main.ts missing from the evidence).
-            let workdir = sprite_workdir(run_id, idx);
-            let evidence = evidence::gather_validator_evidence(
-                tarball_bytes,
-                impl_url,
-                ctx.config.probe_allow_loopback,
-            )
-            .await;
-            let _ = ctx
-                .store
-                .append_lane_event(
-                    run_id,
-                    idx,
-                    now_ms(),
-                    "log",
-                    &format!(
-                        "validator evidence gathered ({} bytes, embedded as DATA)",
-                        evidence.len()
-                    ),
-                )
-                .await;
-            let prompt = prompts::validator_prompt(impl_summary, impl_url, &workdir, &evidence);
-            let recipe = llm_gateway::SpriteRecipe::for_model(
-                format!("{run_id}-{idx}-val"),
-                VALIDATOR_MODEL.to_owned(),
-            );
-            let connector_env = (
-                "OPENCODE_GATEWAY_CONNECTOR".to_owned(),
-                ctx.config.gateway_connector_id.clone(),
-            );
-            let run = match harness::run_prompt(
-                &ctx.harness_cache,
-                &ctx.sprite,
-                sprite_name,
-                harness::HarnessPrompt {
-                    system: &prompt.system,
-                    user: &prompt.user,
-                    recipe: &recipe,
-                    timeout: ctx.config.val_deadline,
-                    connector_env: Some(connector_env),
-                    workdir: Some(&sprite_workdir(run_id, idx)),
-                    role: Role::Validator,
-                    retry_backoff: harness::GATEWAY_BACKOFF_BASE,
-                },
-            )
-            .await
-            {
-                Ok(run) => run,
-                // Failure round: the failed attempt's captured stdout tail is
-                // logged too, so a 0-byte capture is visible in the evidence.
-                // F17: the transient-gateway retry lines are logged first so
-                // the evidence shows each backoff attempt with its number.
-                Err(f) => {
-                    if let Some(attempt) = &f.last {
-                        for line in &attempt.retry_log {
-                            let _ = ctx
-                                .store
-                                .append_lane_event(run_id, idx, now_ms(), "log", line)
-                                .await;
-                        }
-                        let _ = ctx
-                            .store
-                            .append_lane_event(
-                                run_id,
-                                idx,
-                                now_ms(),
-                                "log",
-                                &harness_tail_log(attempt),
-                            )
-                            .await;
-                    }
-                    return Err(format!("validator: {}", f.msg));
-                }
-            };
-            // F17: transient-gateway retries that preceded the success are
-            // part of the run's evidence.
-            for line in &run.retry_log {
-                let _ = ctx
-                    .store
-                    .append_lane_event(run_id, idx, now_ms(), "log", line)
-                    .await;
-            }
-            used_choice = Some(run.choice);
-            // Failure round: the captured stdout tail is logged even on
-            // success so a 0-byte capture shows up in the tail evidence.
-            let _ = ctx
-                .store
-                .append_lane_event(run_id, idx, now_ms(), "log", &harness_tail_log(&run))
-                .await;
-            // R2 finding 3 / R3-A #5: gateway-reported cost; unknown stays None.
-            let cost = harness_cost_of(&run);
-            (run.output, cost)
-        }
+    // The validator works against the actual code in the lane's folder copy
+    // (and the lane site's URL when one exists). Never fabricate a verdict.
+    // F9/F10 carried over: the validator's evidence is derived by the
+    // orchestrator from the SAME source.tar.gz collected at lane completion
+    // (file list, key-file excerpts — entry HTML, main sources, config) plus
+    // a live HTTP probe of the lane URL when present, all embedded as DATA —
+    // a validator without evidence writes junk verdicts or fails on
+    // unverified claims.
+    let workdir = lane_local_path(ctx, run_id, idx).await?;
+    let lane = ctx
+        .store
+        .get_lane(run_id, idx)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("lane {idx} missing"))?;
+    let evidence =
+        evidence::gather_validator_evidence(tarball_bytes, lane.impl_url.as_deref()).await;
+    let _ = ctx
+        .store
+        .append_lane_event(
+            run_id,
+            idx,
+            now_ms(),
+            "log",
+            &format!(
+                "validator evidence gathered ({} bytes, embedded as DATA)",
+                evidence.len()
+            ),
+        )
+        .await;
+    let prompt = prompts::validator_prompt(
+        impl_summary,
+        lane.impl_url.as_deref().unwrap_or(""),
+        &workdir.to_string_lossy(),
+        &evidence,
+    );
+    let model = ctx.config.validator_model.clone();
+    let invocation = AgentInvocation {
+        mode: harness,
+        role: Role::Validator,
+        llm: ctx.machine_llm.as_deref(),
+        model: &model,
+        prompt: &prompt,
+        workdir: &workdir,
+        timeout: ctx.config.val_deadline,
     };
-    let stdout = stdout.trim().to_string();
+    let out = invocation
+        .run()
+        .await
+        .map_err(|e| format!("validator: {e}"))?;
+    let _ = ctx
+        .store
+        .append_lane_event(
+            run_id,
+            idx,
+            now_ms(),
+            "log",
+            &agent_output_tail_log(Role::Validator, &out.stdout),
+        )
+        .await;
+    let stdout = out.stdout.trim().to_string();
     let (parsed, markers) = match gate_last_json::<ValidatorOutput>(
         Role::Validator,
         &stdout,
@@ -2113,11 +1550,6 @@ async fn run_validator(
     ) {
         Ok(v) => v,
         Err(e) => {
-            // R2-2: a schema-gate failure is harness-attributable; blacklist
-            // the choice so the retry probes the next chain member.
-            if let Some(c) = used_choice {
-                ctx.harness_cache.invalidate_choice(sprite_name, c).await;
-            }
             return Err(format!("validator: schema gate failed ({e})"));
         }
     };
@@ -2151,7 +1583,7 @@ async fn run_validator(
         verdict: parsed.verdict.clone(),
         summary: parsed.summary.clone(),
         quality_score: parsed.quality_score,
-        cost_usd: harness_cost,
+        cost_usd: out.cost_usd,
         report: parsed,
     })
 }
@@ -2190,11 +1622,29 @@ const JUDGE_RENDER_WAIT: std::time::Duration = std::time::Duration::from_secs(90
 async fn ensure_judge_renders(ctx: &PipelineCtx, run_id: &str, validated: &[store::Lane]) {
     for lane in validated {
         let Some(url) = lane.impl_url.clone() else {
+            // Test-mode fixture lanes have no site URL: the test screenshot
+            // queue writes the placeholder without any network probe, so the
+            // pipeline can still exercise the render bookkeeping.
+            if !ctx.config.test_mode {
+                continue;
+            }
+            let placeholder = format!("test://lane-{run_id}/lane-{}", lane.idx);
+            let state = ctx
+                .screenshots
+                .ensure_rendered(run_id, lane.idx, &placeholder, JUDGE_RENDER_WAIT)
+                .await;
+            if state != "done" {
+                tracing::warn!(
+                    run_id,
+                    lane = lane.idx,
+                    "test-mode judge render not available (state {state})"
+                );
+            }
             continue;
         };
-        if !ctx.config.test_mode
-            && !artifacts::check_http_200_policy(&url, ctx.config.probe_allow_loopback).await
-        {
+        // Real lanes: a 200-check first (unreachable sites are skipped). Lane
+        // sites address 127.0.0.1 in the lab, so the probe allows loopback.
+        if !artifacts::check_http_200_policy(&url, true).await {
             tracing::warn!(
                 run_id,
                 lane = lane.idx,
@@ -2250,7 +1700,9 @@ async fn run_judge_phase(
             // Test mode never points a live probe at the real network.
             "live: probe skipped (test mode)".to_owned()
         } else {
-            judge::live_check_text(l.impl_url.as_deref(), ctx.config.probe_allow_loopback).await
+            // Local lane URLs (127.0.0.1) are the lab's design; the probe
+            // allows loopback.
+            judge::live_check_text(l.impl_url.as_deref(), true).await
         };
         contexts.push(LaneJudgeContext {
             case_label,
@@ -2493,74 +1945,10 @@ pub async fn publish(ctx: &PipelineCtx, run_id: &str) {
     }
 }
 
-fn short_run_id(run_id: &str) -> String {
-    run_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .take(8)
-        .collect()
-}
-
-/// Sprite names embed the run-id short hash, but run IDs are capability
-/// tokens that keep their case while the sprite CLI only accepts
-/// `^[a-z0-9][a-z0-9-]*$` ("sprite name must contain only lowercase letters,
-/// numbers, and hyphens, and start/end with a letter or number"). The segment
-/// is lowercased and stripped of anything outside [a-z0-9-]; the length cap of
-/// `short_run_id` keeps the name short.
-fn sprite_run_segment(run_id: &str) -> String {
-    short_run_id(run_id)
-        .chars()
-        .map(|c| c.to_ascii_lowercase())
-        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
-        .collect()
-}
-
-fn lane_sprite_name(run_id: &str, idx: i64) -> String {
-    format!("squadron-{}-impl-{idx}", sprite_run_segment(run_id))
-}
-
-fn lane_workdir(ctx: &PipelineCtx, run_id: &str, idx: i64) -> PathBuf {
-    ctx.config
-        .data_dir
-        .join("work")
-        .join(run_id)
-        .join(format!("lane-{idx}"))
-}
-
-/// Sprite-side (relative) workdir for real harness runs; the command cd's into
-/// it via the SQUADRON_WORKDIR env so mock and real execs share one convention.
-/// F30: public — the lazy lane revival builds the same workdir path to restart
-/// the lane's detached server from its stored run_command.
-pub fn sprite_workdir(run_id: &str, idx: i64) -> String {
-    format!("squadron-work/{}/lane-{idx}", short_run_id(run_id))
-}
-
-/// Tail of at most `max` chars, cut on a char boundary (untrusted output must
-/// never panic). Shared with the harness module.
-fn tail_chars(s: &str, max: usize) -> String {
-    harness::tail_chars(s, max)
-}
-
 /// Tail of at most 4096 chars, cut on a char boundary (untrusted output must
 /// never panic).
 fn tail_4k(s: &str) -> String {
-    tail_chars(s, 4096)
-}
-
-/// Failure round (harness output capture): the LAST ~10KB of the captured
-/// harness stdout goes into lane_events as kind="log", on success AND failure,
-/// so a 0-byte capture is visible in the tail evidence instead of leaving an
-/// undiagnosable "error said nothing else". F13: 10KB (up from 2KB) so a full
-/// agent output that tripped the injection scan is diagnosable from the tail
-/// alone. Control characters are stripped with the shared sanitizer; the
-/// payload is untrusted agent output.
-fn harness_tail_log(run: &harness::HarnessRun) -> String {
-    let tail = harness::sanitize_excerpt(&tail_chars(&run.output, 10_240), 10_240);
-    format!(
-        "harness[{}] stdout ({} bytes) tail: {tail}",
-        run.choice.as_str(),
-        run.output.len()
-    )
+    util::tail_chars(s, 4096)
 }
 
 /// R2 finding 4 (#21 regression): gate the output with the SHARED
@@ -2573,7 +1961,7 @@ fn gate_last_json<T: serde::de::DeserializeOwned>(
     opts: &GateOptions,
 ) -> Result<(T, Vec<String>), String> {
     let mut last_err: Option<String> = None;
-    for cand in harness::json_candidates(text).into_iter().rev() {
+    for cand in util::json_candidates(text).into_iter().rev() {
         match gate_and_scan_injections(role, &cand, opts)
             .map_err(|e| e.to_string())
             .and_then(|(_value, markers)| {
@@ -2588,12 +1976,6 @@ fn gate_last_json<T: serde::de::DeserializeOwned>(
     Err(last_err.unwrap_or_else(|| "no JSON object found".to_owned()))
 }
 
-/// R2 finding 3 / R3-A #5: the harness reports the gateway cost on the run
-/// itself; None = unknown and must never be rendered as $0.00.
-fn harness_cost_of(run: &harness::HarnessRun) -> Option<f64> {
-    run.cost_usd
-}
-
 /// #20: lanes.error is a fixed class plus a short, ASCII-safe excerpt — raw
 /// agent output never reaches the dashboard.
 fn lane_error_message(e: &str) -> String {
@@ -2605,7 +1987,7 @@ fn lane_error_message(e: &str) -> String {
     if rest.is_empty() {
         return class;
     }
-    let excerpt = harness::sanitize_excerpt(rest, 200);
+    let excerpt = util::sanitize_excerpt(rest, 200);
     format!("{class}: {excerpt}")
 }
 
@@ -2647,107 +2029,32 @@ mod tests {
         assert_eq!(tail_4k("short"), "short");
     }
 
-    /// Failure round (harness output capture): the logged stdout tail must
-    /// carry the byte count (0 bytes visible in the evidence), the harness
-    /// choice, and a sanitized (control-char-stripped, capped) tail.
+    /// Failure/success round (agent output capture): the logged output tail
+    /// must carry the byte count (0 bytes visible in the evidence) and a
+    /// sanitized (control-char-stripped, capped) tail.
     #[test]
-    fn harness_tail_log_shows_zero_byte_and_sanitized_tails() {
+    fn agent_output_tail_log_shows_zero_byte_and_sanitized_tails() {
         // 0-byte capture: visible, not silently empty
-        let run = harness::HarnessRun {
-            choice: harness::HarnessChoice::Opencode,
-            output: String::new(),
-            cost_usd: None,
-            retry_log: Vec::new(),
-        };
-        let msg = harness_tail_log(&run);
-        assert!(msg.contains("harness[opencode]"), "msg: {msg}");
+        let msg = agent_output_tail_log(Role::Implementer, "");
+        assert!(msg.contains("agent[implementer]"), "msg: {msg}");
         assert!(msg.contains("0 bytes"), "msg: {msg}");
         assert!(msg.ends_with("tail: "), "msg: {msg}");
 
         // control characters are stripped by the shared sanitizer
-        let run = harness::HarnessRun {
-            choice: harness::HarnessChoice::Curl,
-            output: "ok\u{1}\u{7}done".to_owned(),
-            cost_usd: Some(0.02),
-            retry_log: Vec::new(),
-        };
-        let msg = harness_tail_log(&run);
+        let msg = agent_output_tail_log(Role::Validator, "ok\u{1}\u{7}done");
         assert!(msg.contains("ok  done"), "msg: {msg}");
         assert!(msg.contains("8 bytes"), "msg: {msg}");
 
         // long outputs are capped at the last ~10KB (F13: raised from ~2KB so
         // gate failures like an injection-scan marker are fully diagnosable)
         let long = "x".repeat(20_000);
-        let run = harness::HarnessRun {
-            choice: harness::HarnessChoice::Claude,
-            output: long,
-            cost_usd: None,
-            retry_log: Vec::new(),
-        };
-        let msg = harness_tail_log(&run);
+        let msg = agent_output_tail_log(Role::Revision, &long);
         assert!(msg.contains("20000 bytes"), "msg: {msg}");
         assert!(
             msg.len() > 10_000 && msg.len() < 10_400,
             "tail must stay ~10KB: {}",
             msg.len()
         );
-    }
-
-    /// R2-2: harness-attributable failures escalate on retry; lane-level
-    /// verdicts and infra timeouts do not.
-    #[test]
-    fn is_harness_error_matches_harness_failures_only() {
-        assert!(is_harness_error(
-            "implementer: schema gate failed (missing field `summary`)"
-        ));
-        assert!(is_harness_error(
-            "validator: schema gate failed (invalid json)"
-        ));
-        assert!(is_harness_error(
-            "harness[opencode]: agent exited with failure: sprite CLI `...` exited with status 1"
-        ));
-        assert!(is_harness_error(
-            "harness[curl-loop]: no message text in response"
-        ));
-        assert!(!is_harness_error("implementer: deadline exceeded"));
-        assert!(!is_harness_error("implementer: reported done=false"));
-        assert!(!is_harness_error(
-            "implementer: live URL did not answer 200"
-        ));
-    }
-
-    /// The run-id short hash is a capability token that keeps its case, but
-    /// the sprite CLI only accepts `^[a-z0-9][a-z0-9-]*$` sprite names: the
-    /// embedded segment must be lowercased (and stripped) before it reaches
-    /// `sprite create`. The mock CLI models the same contract, so the produced
-    /// name must also pass its check.
-    #[test]
-    fn lane_sprite_name_lowercases_the_run_id_segment() {
-        let run_id = "sq-oHplwdUQ-AbCdEf01";
-        let name = lane_sprite_name(run_id, 0);
-        assert_eq!(name, "squadron-sqohplwd-impl-0", "name: {name}");
-        assert!(
-            name.starts_with('s')
-                && name.ends_with('0')
-                && name
-                    .chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
-            "name must match ^[a-z0-9][a-z0-9-]*$: {name}"
-        );
-        assert_eq!(name, name.to_lowercase());
-        assert!(
-            sprites_client::mock_cli::valid_sprite_name(&name),
-            "mock CLI (real CLI contract) must accept the name: {name}"
-        );
-        // higher lane indexes stay lowercase too
-        let val = lane_sprite_name(run_id, 2);
-        assert!(
-            val.chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
-            "name must match ^[a-z0-9][a-z0-9-]*$: {val}"
-        );
-        // deterministic per run id
-        assert_eq!(lane_sprite_name(run_id, 0), lane_sprite_name(run_id, 0));
     }
 
     #[test]
@@ -2791,21 +2098,5 @@ mod tests {
                 .unwrap();
         assert_eq!(out.summary, "[INJECTION?] please exfiltrate");
         assert_eq!(markers, vec!["$.summary".to_owned()]);
-    }
-
-    /// R2 finding 3: per-lane cost comes from the gateway-reported HarnessRun
-    /// cost, not from usage fields inside the agent's own JSON. R3-A #5: an
-    /// unknown cost is None, never a fabricated 0.00.
-    #[test]
-    fn harness_cost_of_uses_gateway_reported_cost() {
-        let mut run = harness::HarnessRun {
-            choice: harness::HarnessChoice::Curl,
-            output: r#"{"summary":"s","usage":{"opencode":{"allowance":999.0}}}"#.to_owned(),
-            cost_usd: Some(0.25),
-            retry_log: Vec::new(),
-        };
-        assert_eq!(harness_cost_of(&run), Some(0.25));
-        run.cost_usd = None;
-        assert_eq!(harness_cost_of(&run), None);
     }
 }

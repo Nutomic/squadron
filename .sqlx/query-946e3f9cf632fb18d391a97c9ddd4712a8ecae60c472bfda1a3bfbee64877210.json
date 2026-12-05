@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE lanes SET local_path = COALESCE(?, local_path), impl_model = ?, impl_started_at = ?, impl_deadline = ? WHERE run_id = ? AND idx = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": []
+  },
+  "hash": "946e3f9cf632fb18d391a97c9ddd4712a8ecae60c472bfda1a3bfbee64877210"
+}
