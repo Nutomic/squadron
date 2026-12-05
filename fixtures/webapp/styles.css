@@ -1,0 +1,46 @@
+/* Squadron Lab fixture styles — plain CSS, self-hosted, no build step. */
+:root {
+  color-scheme: light dark;
+  --accent: #2563eb;
+}
+
+body {
+  font-family: system-ui, sans-serif;
+  margin: 2rem auto;
+  max-width: 40rem;
+  padding: 0 1rem;
+  line-height: 1.5;
+}
+
+header {
+  border-bottom: 1px solid var(--accent);
+  margin-bottom: 1.5rem;
+}
+
+h1, h2 {
+  color: var(--accent);
+}
+
+#runs-list {
+  padding-left: 1.25rem;
+}
+
+#run-form {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+#run-form input {
+  flex: 1;
+  padding: 0.4rem 0.6rem;
+}
+
+#run-form button {
+  background: var(--accent);
+  border: 0;
+  border-radius: 4px;
+  color: #fff;
+  cursor: pointer;
+  padding: 0.4rem 0.9rem;
+}

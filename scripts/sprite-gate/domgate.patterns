@@ -1,0 +1,8 @@
+# domgate.patterns — expected DOM substrings for the Squadron Lab server.
+# One substring per line; blank lines and `#` comments are ignored.
+# Every line must appear (plain substring match) in the dumped DOM of EACH
+# gated path. Add per-run extras with `domgate.sh -p '<pattern>' ...`.
+#
+# The lab's runs list id (the "one #runs-table-style id" rule from the test
+# plan) — also present in the fixture webapp under fixtures/webapp/.
+id="runs-list"
