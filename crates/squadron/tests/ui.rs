@@ -179,6 +179,82 @@ async fn runs_page_and_fragment_list_runs() {
     }
 }
 
+/// The 5s htmx poll on #runs-table must receive ONLY the table fragment: the
+/// calibration block (rendered once on the static /runs page) must never be
+/// part of the polled response, or every swap re-inserts it — and since the
+/// swapped-in fragment also carries id="runs-table", each copy polls too and
+/// the page fills with dozens of identical calibration tables.
+#[tokio::test]
+async fn runs_table_fragment_excludes_calibration_and_single_id() {
+    let (app, store) = app().await;
+    // Seed a judged run with validator findings so the calibration block is
+    // actually non-empty on /runs.
+    let run = store.create_run("brief", 2, 100).await.unwrap();
+    store.insert_lane(&run.id, 0, "{}").await.unwrap();
+    store
+        .start_impl(&run.id, 0, "sprite", "url", "glm-5.3-flash", 0, 0)
+        .await
+        .unwrap();
+    store
+        .start_validation(&run.id, 0, "deepseek-v4.1-flash", 0, 0)
+        .await
+        .unwrap();
+    store
+        .set_validator_report(
+            &run.id,
+            0,
+            r#"{"features":[],"bugs":["crash on load"],"security":[]}"#,
+        )
+        .await
+        .unwrap();
+    store
+        .finish_validation(&run.id, 0, "pass", "summary", 80.0)
+        .await
+        .unwrap();
+    store
+        .finish_run(&run.id, "judged", "Winner.", 0, Some(1.0), 200)
+        .await
+        .unwrap();
+
+    let runs_html = body_string(
+        app.clone()
+            .oneshot(Request::builder().uri("/runs").body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .into_body(),
+    )
+    .await;
+    assert_eq!(
+        runs_html.matches("Validator calibration").count(),
+        1,
+        "calibration renders exactly once on /runs: {runs_html}"
+    );
+    assert!(runs_html.contains("Flagged on lost"));
+
+    let frag = body_string(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/runs/table")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body(),
+    )
+    .await;
+    assert!(
+        !frag.contains("Validator calibration"),
+        "polled fragment must not contain the calibration block: {frag}"
+    );
+    assert_eq!(
+        frag.matches(r#"id="runs-table""#).count(),
+        1,
+        "fragment carries exactly one #runs-table (duplicated ids each poll): {frag}"
+    );
+}
+
 /// F25: the whole runs-table row links to the run page, the run id column is
 /// hidden (the brief column got the space), and a lanes column shows n_lanes.
 #[tokio::test]

@@ -1,0 +1,28 @@
+{% if !calibration.is_empty() %}
+<div id="calibration" class="bg-base-100 border border-base-300 rounded-xl mb-4 px-4 py-3">
+  <div class="flex items-center gap-3 mb-2">
+    <h2 class="text-sm font-semibold tracking-tight">Validator calibration</h2>
+    <span class="text-[12px] text-base-content/60">findings reported vs final outcome, judged runs only</span>
+  </div>
+  <table class="runs-table w-full">
+    <thead>
+      <tr>
+        <th>Validator</th>
+        <th>Lanes</th>
+        <th>Flagged on lost</th>
+        <th>Flagged on won</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for c in calibration %}
+      <tr>
+        <td class="text-[13px] text-base-content">{{ c.val_model }}</td>
+        <td class="mono-num text-base-content/70">{{ c.lanes }}</td>
+        <td class="mono-num text-base-content/70">{{ c.flagged_lost }}</td>
+        <td class="mono-num text-base-content/70">{{ c.flagged_won }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}

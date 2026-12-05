@@ -357,7 +357,6 @@ pub struct RunsTemplate {
 #[template(path = "runs_table.html")]
 pub struct RunsTableTemplate {
     pub rows: Vec<RunRow>,
-    pub calibration: Vec<CalibRow>,
 }
 
 pub struct RunRow {
@@ -392,9 +391,11 @@ async fn runs_page(State(state): State<SharedState>) -> HtmlResponse<String> {
 }
 
 async fn runs_table(State(state): State<SharedState>) -> HtmlResponse<String> {
+    // Polled every 5s by htmx: rows only. Calibration lives in calibration.html
+    // on the static /runs page — including it here duplicated the block (and
+    // the duplicate-id divs each poll, multiplying it) on every swap.
     let rows = load_rows(&state.store).await;
-    let calibration = load_calibration(&state.store).await;
-    let tpl = RunsTableTemplate { rows, calibration };
+    let tpl = RunsTableTemplate { rows };
     HtmlResponse(tpl.render().unwrap_or_default())
 }
 

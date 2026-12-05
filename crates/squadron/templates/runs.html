@@ -11,6 +11,10 @@
   <div class="flex-1"></div>
 </div>
 <div class="max-w-7xl mx-auto px-4 pb-12">
+  <!-- Calibration renders ONCE, outside the polled #runs-table fragment —
+       the /runs/table response must contain only #runs-table, or every 5s
+       htmx swap duplicates the block (duplicated id → every copy polls). -->
+  {% include "calibration.html" %}
   {% include "runs_table.html" %}
 </div>
 {% endblock %}
