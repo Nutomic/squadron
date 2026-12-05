@@ -42,7 +42,22 @@ All cargo commands need a real multi-core box — this repo's development happen
 - `--variant low` (low reasoning effort) occasionally yields empty model output — retry on empty stdout, never proceed silently.
 - Gate runs under artificial timeouts get killed mid-compile; after `fmt --all`, a cold recompile can exceed 25 min.
 
+## Repo map (start here — skip the initial explore)
+
+- `crates/orchestrator/src/config.rs` — `PipelineConfig` (deadlines, retries, slot limits; env overrides pattern at `max_concurrent_lanes_from_env`), wired in `crates/squadron/src/main.rs`. Notable fields: `impl_deadline`/`val_deadline` per phase, `lane_total_deadline` (whole-lane budget enforced in `run_lane`), `retries_per_lane`, `self_heal_attempts` (lane re-run with failure context via `prompts::roles::retry_prompt`), `judge_reps` (multi-rep judge; per-rep winners in `runs.judge_verdicts_json`, agreement rate + validator calibration stats on the dashboard).
+- `crates/orchestrator/src/pipeline.rs` — the whole pipeline: `execute_run`/`run_judge_phase` (judge set = lanes `state == "validated" && verdict pass`), `run_lane` (implementer retries, validator retry loop, `MAX_REVISIONS = 2` review loop, `run_revision_pass`), `persist_judge_verdict`, cost accumulation via `store.add_lane_cost`.
+- `crates/orchestrator/src/judge.rs` — `run_judge_ladder` + `JudgeRung` (PrimaryWithImages → TextOnly → Deterministic fallback), gate + injection scan per attempt.
+- `crates/orchestrator/src/net.rs` — shared SSRF-safe fetch/probe checks.
+- `crates/prompts/src/roles.rs` — `implementer_prompt`, `revision_prompt`, `validator_prompt`; `schema.rs` — `Variant` shapes + JSON-schema gate; model constants (`IMPLEMENTER_MODEL`, judge models in `llm_gateway`) are hardcoded, not configurable.
+- `crates/store/src/store.rs` — all SQLx queries (compile-time checked offline cache in-tree; migrations in `migrations/`, add new ones with monotonic timestamps); models in `crates/store/src/models.rs` (`runs`, `lanes`, `lane_events`; `runs.total_cost_usd`, `lanes.cost_usd`, `impl_model`/`val_model`).
+- `crates/squadron/src/web.rs` — axum router (routes at :55), Askama templates in `crates/squadron/templates/` (inherit `base.html`, strict CSP), static assets in `crates/squadron/static/`; `state.rs` holds `PipelineCtx` wiring; `api.rs` validates run requests.
+- `crates/squadron/island/` — small Svelte island (Vite); keep small, JS only.
+- `crates/llm_gateway/src/` — machine-side LLM client; `types.rs` has `Usage`/`cost_usd()`.
+- `crates/sprites_client/` — typed `sprite` CLI wrapper + mocks (see Conventions for the mirror rule).
+- `fly.toml` + `Dockerfile` — Fly.io deployment (app `squadron`, volume `/data`, SQLite at `/data/squadron.db`, single-process). `deploy/k8s/` — minimal single-replica Kubernetes manifests (SQLite ⇒ 1 replica, RWO PVC).
+
 ## Background
 
 - `docs/BACKLOG.md` — reviewed-but-deferred items; read before "improving" something, it may be a known tradeoff.
+- `scripts/sprite-swarm/` — sprite worker swarm tooling (supervise/launch/watch + README with the hard-won gotchas: 30-min progress checks, session keepalive, DONE-marker lifecycle, opencode /tmp rejection). Read it before driving multi-sprite work.
 - README's "What I got wrong and fixed" section documents the build's failure history.
