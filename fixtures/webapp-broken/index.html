@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Squadron Lab — fixture webapp</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <h1>Squadron Lab fixture</h1>
+    <p>A deliberately small web project the lab can target in tests and e2e.</p>
+  </header>
+
+  <main>
+    <section>
+      <h2>Runs</h2>
+      <ul id="runs-list">
+        <li>seed run — baseline</li>
+      </ul>
+      <p id="runs-empty" hidden>No runs yet.</p>
+    </section>
+
+    <section>
+      <h2>New run</h2>
+      <form id="run-form">
+        <label for="run-goal">Goal</label>
+        <input id="run-goal" name="goal" type="text" placeholder="Improve the list" required>
+        <button id="submit-btn" type="submit">Queue run</button>
+      </form>
+      <p id="form-status" role="status"></p>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
