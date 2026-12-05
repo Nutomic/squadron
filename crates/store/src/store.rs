@@ -253,9 +253,10 @@ impl Store {
     }
 
     /// Track C: persist the per-rep judge verdicts — a JSON array of the
-    /// winner lane id each judge rep produced over the same validated lane
-    /// set (null winner allowed; `[]` when no rep gated). Best-effort from
-    /// the pipeline; the run's operative verdict stays the source of truth.
+    /// winner lane id + ladder rung each judge rep produced over the same
+    /// validated lane set (null winner allowed; `[]` when no rep gated).
+    /// Best-effort from the pipeline; the run's operative verdict stays the
+    /// source of truth.
     pub async fn set_run_judge_verdicts(
         &self,
         id: &str,
@@ -939,32 +940,97 @@ fn json_arr_findings(report: &serde_json::Value, key: &str) -> bool {
     })
 }
 
-/// Track C: parse the persisted per-rep judge verdicts JSON. Unparsable or
-/// legacy content yields an empty slice (no agreement data).
-pub fn parse_judge_verdicts(verdicts_json: &str) -> Vec<Option<i64>> {
-    serde_json::from_str(verdicts_json).unwrap_or_default()
+/// Track C: one parsed per-rep judge verdict entry. `winner` is the lane the
+/// rep picked (None for a null/legacy entry); `rung` is the ladder rung that
+/// served the rep (None for legacy integer-shaped entries, which predate
+/// per-rep rungs and count toward every agreement rate).
+#[derive(Debug, Clone, PartialEq)]
+pub struct JudgeRepRecord {
+    pub winner: Option<i64>,
+    pub rung: Option<String>,
 }
 
-/// Track C: agreement rate = reps agreeing with the operative winner divided
-/// by valid (gated) reps. None when no rep gated (nothing to agree on).
-pub fn judge_agreement(verdicts: &[Option<i64>], winner_lane: Option<i64>) -> Option<f64> {
-    if verdicts.is_empty() {
+/// Track C: parse the persisted per-rep judge verdicts JSON. Entries are
+/// either `{"winner": n, "rung": "..."}` objects (current shape) or plain
+/// integers (legacy shape, rung unknown). Unparsable content yields an empty
+/// slice (no agreement data).
+pub fn parse_judge_verdicts(verdicts_json: &str) -> Vec<JudgeRepRecord> {
+    serde_json::from_str::<Vec<serde_json::Value>>(verdicts_json)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|entry| {
+            if let Some(winner) = entry.as_i64() {
+                JudgeRepRecord {
+                    winner: Some(winner),
+                    rung: None,
+                }
+            } else {
+                JudgeRepRecord {
+                    winner: entry.get("winner").and_then(serde_json::Value::as_i64),
+                    rung: entry
+                        .get("rung")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                }
+            }
+        })
+        .collect()
+}
+
+/// Track C: agreement core — the rate of reps agreeing with the operative
+/// winner over the ELIGIBLE reps, plus the eligible count for rendering.
+/// Eligible = reps on the SAME rung as the operative verdict (the FIRST
+/// gated rep); when the rung is unknown (legacy entries), all reps count.
+/// None when no rep is eligible (nothing to agree on).
+fn judge_agreement_core(
+    verdicts: &[JudgeRepRecord],
+    winner_lane: Option<i64>,
+) -> Option<(f64, usize)> {
+    let operative_rung = verdicts.first()?.rung.as_deref();
+    let eligible: Vec<&JudgeRepRecord> = match operative_rung {
+        Some(rung) => verdicts
+            .iter()
+            .filter(|v| v.rung.as_deref() == Some(rung))
+            .collect(),
+        None => verdicts.iter().collect(),
+    };
+    if eligible.is_empty() {
         return None;
     }
-    let agree = verdicts.iter().filter(|w| **w == winner_lane).count();
-    Some(agree as f64 / verdicts.len() as f64)
+    let agree = eligible.iter().filter(|v| v.winner == winner_lane).count();
+    Some((agree as f64 / eligible.len() as f64, eligible.len()))
+}
+
+/// Track C: agreement rate = reps on the operative rung agreeing with the
+/// operative winner divided by the reps on that rung. None when no rep
+/// gated (nothing to agree on).
+pub fn judge_agreement(verdicts: &[JudgeRepRecord], winner_lane: Option<i64>) -> Option<f64> {
+    judge_agreement_core(verdicts, winner_lane).map(|(rate, _)| rate)
 }
 
 /// Track C: render form of the agreement rate — "3/3" reps agreed, or empty
 /// when there is no agreement data (never fabricated).
 pub fn judge_agreement_label(verdicts_json: &str, winner_lane: Option<i64>) -> String {
+    judge_agreement_parts(verdicts_json, winner_lane).0
+}
+
+/// Track C: agreement label plus the operative verdict's rung (the FIRST
+/// gated rep's ladder rung), for rendering "3/3 (rung)" lines. Empty/None
+/// when there is no agreement data (never fabricated).
+pub fn judge_agreement_parts(
+    verdicts_json: &str,
+    winner_lane: Option<i64>,
+) -> (String, Option<String>) {
     let verdicts = parse_judge_verdicts(verdicts_json);
-    match judge_agreement(&verdicts, winner_lane) {
-        Some(rate) => {
-            let agree = (rate * verdicts.len() as f64).round() as usize;
-            format!("{agree}/{}", verdicts.len())
+    match judge_agreement_core(&verdicts, winner_lane) {
+        Some((rate, total)) => {
+            let agree = (rate * total as f64).round() as usize;
+            (
+                format!("{agree}/{total}"),
+                verdicts.first().and_then(|v| v.rung.clone()),
+            )
         }
-        None => String::new(),
+        None => (String::new(), None),
     }
 }
 

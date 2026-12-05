@@ -633,8 +633,8 @@ pub struct GalleryTemplate {
     pub events_url: String,
     pub snapshot_url: String,
     pub status: String,
-    /// Track C: judge agreement label ("3/3") for judged runs; empty when the
-    /// run has no multi-rep verdict data.
+    /// Track C: judge agreement label ("3/3 (rung)") for judged runs; empty
+    /// when the run has no multi-rep verdict data.
     pub judge_agreement: String,
     /// Review F3 #3: CSRF token (also set as a cookie on this GET) for the
     /// island's launch dialog.
@@ -714,9 +714,17 @@ async fn gallery(State(state): State<SharedState>, Path(run_id): Path<String>) -
     }
     let token = csrf::new_token();
     // Track C: judge agreement over the per-rep verdicts (empty when the run
-    // predates multi-rep judging or no rep gated).
+    // predates multi-rep judging or no rep gated). The gallery line carries
+    // the operative verdict's ladder rung: reps on other rungs were a
+    // different judge and don't count toward the rate.
     let judge_agreement = match state.store.get_run_judge_verdicts(&run.id).await {
-        Ok(Some(json)) => store::judge_agreement_label(&json, run.winner_lane),
+        Ok(Some(json)) => {
+            let (label, rung) = store::judge_agreement_parts(&json, run.winner_lane);
+            match rung {
+                Some(rung) => format!("{label} ({rung})"),
+                None => label,
+            }
+        }
         _ => String::new(),
     };
     let tpl = GalleryTemplate {

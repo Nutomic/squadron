@@ -2350,8 +2350,9 @@ async fn persist_judge_verdict(
     decompose_cost: Option<f64>,
     final_status: &str,
     rung: &str,
-    // Track C: JSON array of per-rep winner lane ids (null winner allowed);
-    // empty when the verdict came from the deterministic fallback.
+    // Track C: JSON array of per-rep judge outcomes ({winner, rung} entries,
+    // null winner allowed); empty when the verdict came from the
+    // deterministic fallback.
     verdicts_json: &str,
 ) -> Result<(), String> {
     let ts = now_ms();

@@ -134,14 +134,26 @@ pub async fn run_judge_ladder(
     .map_err(|_| "judge: deadline exceeded".to_owned())?
 }
 
+/// Track C: one gated rep's persisted outcome — the winner lane it picked
+/// and the ladder rung that served it. Serialized into the run's
+/// judge_verdicts_json so the agreement rate can count only reps judged on
+/// the SAME rung as the operative verdict (a text-only retry does not
+/// disagree with the image-primary operative, it was a different judge).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct JudgeRepOutcome {
+    pub winner: Option<i64>,
+    pub rung: &'static str,
+}
+
 /// Track C: multi-rep judge outcome. `operative` is the FIRST rep that
 /// produced a gated verdict (identical downstream behavior to the single-shot
-/// ladder); `rep_winners` records the winner lane of every rep that gated (a
-/// failed rep contributes nothing — it "just doesn't count"); `total_cost_usd`
-/// sums the successful reps' known spend so run cost stays truthful.
+/// ladder); `rep_winners` records the winner lane + rung of every rep that
+/// gated (a failed rep contributes nothing — it "just doesn't count");
+/// `total_cost_usd` sums the successful reps' known spend so run cost stays
+/// truthful.
 pub struct JudgeRepsOutcome {
     pub operative: Option<JudgeVerdict>,
-    pub rep_winners: Vec<Option<i64>>,
+    pub rep_winners: Vec<JudgeRepOutcome>,
     pub total_cost_usd: Option<f64>,
     pub attempted_reps: usize,
     pub last_error: Option<String>,
@@ -230,7 +242,10 @@ pub async fn run_judge_reps(
             };
             match result {
                 Ok(verdict) => {
-                    outcome.rep_winners.push(Some(verdict.output.winner as i64));
+                    outcome.rep_winners.push(JudgeRepOutcome {
+                        winner: Some(verdict.output.winner as i64),
+                        rung: verdict.rung.label(),
+                    });
                     if let Some(cost) = verdict.cost_usd {
                         costs.push(cost);
                     }

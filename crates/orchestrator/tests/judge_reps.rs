@@ -316,11 +316,25 @@ async fn all_clean_reps_are_recorded_with_full_agreement() {
         .await
         .unwrap()
         .unwrap_or_default();
-    assert_eq!(store::parse_judge_verdicts(&verdicts), vec![Some(0); 3]);
+    assert_eq!(
+        store::parse_judge_verdicts(&verdicts),
+        vec![
+            store::JudgeRepRecord {
+                winner: Some(0),
+                rung: Some("glm-5.3-flash+images".to_owned())
+            };
+            3
+        ]
+    );
     assert_eq!(
         store::judge_agreement_label(&verdicts, Some(0)),
         "3/3",
         "all reps agree with the operative winner"
+    );
+    assert_eq!(
+        store::judge_agreement_parts(&verdicts, Some(0)),
+        ("3/3".to_owned(), Some("glm-5.3-flash+images".to_owned())),
+        "the gallery line carries the operative rung"
     );
     assert_rung(&store, &final_run, "glm-5.3-flash+images").await;
 }
@@ -356,8 +370,11 @@ async fn one_gated_rep_suffices_and_failed_reps_do_not_count() {
         .unwrap_or_default();
     assert_eq!(
         store::parse_judge_verdicts(&verdicts),
-        vec![Some(0)],
-        "only the gated rep is recorded"
+        vec![store::JudgeRepRecord {
+            winner: Some(0),
+            rung: Some("glm-5.3-flash+images".to_owned())
+        }],
+        "only the gated rep is recorded, with its rung"
     );
     assert_eq!(
         store::judge_agreement_label(&verdicts, Some(0)),
@@ -438,5 +455,11 @@ async fn judge_reps_one_is_the_single_shot_behavior() {
         .await
         .unwrap()
         .unwrap_or_default();
-    assert_eq!(store::parse_judge_verdicts(&verdicts), vec![Some(0)]);
+    assert_eq!(
+        store::parse_judge_verdicts(&verdicts),
+        vec![store::JudgeRepRecord {
+            winner: Some(0),
+            rung: Some("glm-5.3-flash+images".to_owned())
+        }]
+    );
 }

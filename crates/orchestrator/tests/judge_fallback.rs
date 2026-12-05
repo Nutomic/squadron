@@ -356,7 +356,13 @@ async fn primary_judge_400_uses_deepseek_text_only() {
         .await
         .unwrap()
         .unwrap_or_default();
-    assert_eq!(store::parse_judge_verdicts(&verdicts), vec![Some(0)]);
+    assert_eq!(
+        store::parse_judge_verdicts(&verdicts),
+        vec![store::JudgeRepRecord {
+            winner: Some(0),
+            rung: Some("deepseek-v4.1-flash text-only".to_owned())
+        }]
+    );
     assert_rung(&store, &final_run, "deepseek-v4.1-flash text-only").await;
     assert_no_run_failed(&store, &final_run).await;
 }
@@ -457,7 +463,7 @@ async fn all_judge_rungs_failing_still_yields_partial_with_fallback_winner() {
         .unwrap_or_default();
     assert_eq!(
         store::parse_judge_verdicts(&verdicts),
-        Vec::<Option<i64>>::new()
+        Vec::<store::JudgeRepRecord>::new()
     );
     assert_eq!(store::judge_agreement_label(&verdicts, Some(0)), "");
     assert_rung(&store, &final_run, "deterministic_fallback").await;

@@ -260,8 +260,9 @@ async fn set_run_n_lanes_updates_the_run_row() {
 }
 
 /// Track C: the per-rep judge verdicts JSON round-trips, and the agreement
-/// math counts reps agreeing with the operative winner over VALID reps
-/// (null winners allowed; empty/no data yields no rate — never fabricated).
+/// math counts reps on the OPERATIVE verdict's rung agreeing with the
+/// operative winner (legacy integer entries count everywhere; null winners
+/// allowed; empty/no data yields no rate — never fabricated).
 #[tokio::test]
 async fn judge_verdicts_roundtrip_and_agreement_math() {
     let store = Store::connect_in_memory().await.unwrap();
@@ -287,18 +288,90 @@ async fn judge_verdicts_roundtrip_and_agreement_math() {
             .as_deref(),
         Some("[0, 0, 1]")
     );
+    // Legacy integer entries: rung unknown, every rep counts.
     let verdicts = store::parse_judge_verdicts("[0, 0, 1]");
-    assert_eq!(verdicts, vec![Some(0), Some(0), Some(1)]);
+    assert_eq!(
+        verdicts,
+        vec![
+            store::JudgeRepRecord {
+                winner: Some(0),
+                rung: None
+            },
+            store::JudgeRepRecord {
+                winner: Some(0),
+                rung: None
+            },
+            store::JudgeRepRecord {
+                winner: Some(1),
+                rung: None
+            }
+        ]
+    );
     assert_eq!(store::judge_agreement(&verdicts, Some(0)), Some(2.0 / 3.0));
     assert_eq!(store::judge_agreement(&verdicts, Some(1)), Some(1.0 / 3.0));
     assert_eq!(
         store::judge_agreement_label("[0, 0, 1]", Some(0)),
         "2/3".to_owned()
     );
+
+    // Current shape: {winner, rung} objects. Only reps on the operative
+    // (FIRST gated rep's) rung count — a text-only retry disagrees with a
+    // different judge, not with the operative one.
+    let mixed = r#"[
+        {"winner":0,"rung":"glm-5.3-flash+images"},
+        {"winner":1,"rung":"deepseek-v4.1-flash text-only"},
+        {"winner":1,"rung":"deepseek-v4.1-flash text-only"}
+    ]"#;
+    let parsed = store::parse_judge_verdicts(mixed);
+    assert_eq!(
+        parsed,
+        vec![
+            store::JudgeRepRecord {
+                winner: Some(0),
+                rung: Some("glm-5.3-flash+images".to_owned())
+            },
+            store::JudgeRepRecord {
+                winner: Some(1),
+                rung: Some("deepseek-v4.1-flash text-only".to_owned())
+            },
+            store::JudgeRepRecord {
+                winner: Some(1),
+                rung: Some("deepseek-v4.1-flash text-only".to_owned())
+            }
+        ]
+    );
+    assert_eq!(
+        store::judge_agreement(&parsed, Some(0)),
+        Some(1.0),
+        "only the operative rung's rep counts"
+    );
+    assert_eq!(
+        store::judge_agreement(&parsed, Some(1)),
+        Some(0.0),
+        "the operative rung's rep disagrees with lane 1"
+    );
+    assert_eq!(
+        store::judge_agreement_parts(mixed, Some(0)),
+        ("1/1".to_owned(), Some("glm-5.3-flash+images".to_owned())),
+        "label carries the operative rung for the gallery line"
+    );
+
     // Null winners are legal entries and count as "agreeing" only with a
     // null operative winner.
     let with_null = store::parse_judge_verdicts("[null, 0]");
-    assert_eq!(with_null, vec![None, Some(0)]);
+    assert_eq!(
+        with_null,
+        vec![
+            store::JudgeRepRecord {
+                winner: None,
+                rung: None
+            },
+            store::JudgeRepRecord {
+                winner: Some(0),
+                rung: None
+            }
+        ]
+    );
     assert_eq!(store::judge_agreement(&with_null, Some(0)), Some(0.5));
     assert_eq!(
         store::judge_agreement_label("[null, null]", None),
