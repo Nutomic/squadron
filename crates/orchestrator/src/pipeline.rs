@@ -608,6 +608,10 @@ async fn run_lane(
 ) -> Result<(), String> {
     let mut failure_context: Option<FailureContext> = None;
     let mut self_heals = 0usize;
+    // Track A: the lane-total budget clock starts HERE — run_lane entry — and
+    // is shared by every self-heal re-run. A per-re-run clock would let each
+    // self-heal reset the budget (worst case (1+self_heal_attempts)×deadline).
+    let lane_started_ms = now_ms();
     loop {
         let res = run_lane_once(
             &ctx,
@@ -616,6 +620,7 @@ async fn run_lane(
             &harness,
             reserved.take(),
             failure_context.as_ref(),
+            lane_started_ms,
         )
         .await;
         match res {
@@ -659,7 +664,9 @@ async fn run_lane(
 }
 
 /// One lane cycle: implementer phase -> validator/review loop. Ok(()) = the
-/// lane validated; Err carries how the cycle stopped.
+/// lane validated; Err carries how the cycle stopped. `lane_started_ms` is
+/// the run_lane entry clock, owned by the self-heal wrapper so the lane-total
+/// budget survives self-heal re-runs instead of restarting for each one.
 async fn run_lane_once(
     ctx: &Arc<PipelineCtx>,
     run_id: &str,
@@ -667,6 +674,7 @@ async fn run_lane_once(
     harness: &HarnessMode,
     mut reserved: Option<OwnedSemaphorePermit>,
     failure: Option<&FailureContext>,
+    lane_started_ms: i64,
 ) -> Result<(), LaneStop> {
     let mut attempts = 0;
     // R3-A #4: two independent retry budgets. Lane-level failures (transient
@@ -685,10 +693,9 @@ async fn run_lane_once(
     // tighter retry cap.
     let mut slot_requeues = 0;
     let mut rate_limit_requeues = 0;
-    // Track A: the lane-total budget is measured from run_lane entry and
+    // Track A: the lane-total budget (`lane_started_ms` from run_lane entry)
     // pre-empts every new phase (implementer attempt, validator attempt,
     // revision pass) but never aborts a phase mid-flight.
-    let lane_started_ms = now_ms();
 
     // --- Implementer phase (F9): sprite creation + implementer session +
     // 200 gate + artifacts. ONLY implementer-phase failures destroy the
