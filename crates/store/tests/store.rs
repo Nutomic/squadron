@@ -519,6 +519,64 @@ async fn validator_calibration_flags_losers_not_winners() {
     assert_eq!((glm.lanes, glm.won, glm.flagged_won), (1, 1, 1));
 }
 
+/// F40: calibration counts only TERMINAL judged runs (judged/partial/
+/// promoted), like the leaderboard — a legacy row that carries a winner but
+/// a non-terminal status is not a judged outcome.
+#[tokio::test]
+async fn validator_calibration_excludes_non_judged_status() {
+    let store = Store::connect_in_memory().await.unwrap();
+    store.migrate().await.unwrap();
+    // A run row with a winner_lane but status 'running' (legacy/crash state).
+    let run = store.create_run("brief", 1, 100).await.unwrap();
+    store.insert_lane(&run.id, 0, "{}").await.unwrap();
+    store
+        .start_validation(&run.id, 0, "deepseek-v4.1-flash", 1, 2)
+        .await
+        .unwrap();
+    store
+        .finish_validation(&run.id, 0, "pass", "summary", 80.0)
+        .await
+        .unwrap();
+    store
+        .finish_run(&run.id, "running", "Winner.", 0, Some(1.0), 200)
+        .await
+        .unwrap();
+
+    let calib = store.validator_calibration().await.unwrap();
+    assert!(
+        calib.is_empty(),
+        "a non-terminal run must not feed the calibration: {calib:?}"
+    );
+
+    // The same run judged: it counts.
+    store
+        .finish_run(&run.id, "judged", "Winner.", 0, Some(1.0), 300)
+        .await
+        .unwrap();
+    let calib = store.validator_calibration().await.unwrap();
+    assert_eq!(calib.len(), 1);
+    assert_eq!(calib[0].val_model, "deepseek-v4.1-flash");
+    assert_eq!(calib[0].lanes, 1);
+}
+
+/// F40: the index migration landed — the calibration/leaderboard hot-path
+/// indexes exist on the migrated schema.
+#[tokio::test]
+async fn judge_index_migration_creates_indexes() {
+    let store = Store::connect_in_memory().await.unwrap();
+    store.migrate().await.unwrap();
+    use sqlx::Row;
+    for index in ["idx_lanes_val_model", "idx_runs_status_winner"] {
+        let row = sqlx::query("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?")
+            .bind(index)
+            .fetch_optional(store.pool())
+            .await
+            .unwrap();
+        assert!(row.is_some(), "missing index {index}");
+        let _ = row.map(|r| r.try_get::<String, _>("name").unwrap());
+    }
+}
+
 /// Track D: the leaderboard groups judged runs by n_lanes with mean cost,
 /// mean winner quality, win-rate spread across winner models, mean judge
 /// agreement, and self-heal recoveries (0 when the column has not landed).

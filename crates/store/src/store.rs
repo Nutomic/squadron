@@ -699,13 +699,17 @@ impl Store {
     /// WON — a well-calibrated validator flags losers, not winners. Uses only
     /// existing columns; the report shape is read tolerantly (legacy
     /// `{values: [...]}` reports count too) and an unparsable report falls
-    /// back to the lane's `val_verdict = 'fail'`.
+    /// back to the lane's `val_verdict = 'fail'`. Like the leaderboard, only
+    /// runs with a terminal judged status (`judged`/`partial`/`promoted`)
+    /// count — a legacy row with a winner but a non-terminal status is not a
+    /// judged outcome.
     pub async fn validator_calibration(&self) -> Result<Vec<ValidatorCalibration>, StoreError> {
         use sqlx::Row;
         let rows = sqlx::query(
             "SELECT l.val_model AS val_model, l.idx AS idx, l.val_verdict AS val_verdict, l.val_report_json AS val_report_json, r.winner_lane AS winner_lane \
              FROM lanes l JOIN runs r ON r.id = l.run_id \
-             WHERE l.val_model IS NOT NULL AND r.winner_lane IS NOT NULL",
+             WHERE l.val_model IS NOT NULL AND r.winner_lane IS NOT NULL \
+               AND r.status IN ('judged', 'partial', 'promoted')",
         )
         .fetch_all(&self.pool)
         .await?;
