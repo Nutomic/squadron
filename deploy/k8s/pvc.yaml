@@ -1,0 +1,13 @@
+# Matches the 10GB Fly volume (fly.toml squadron_data): SQLite DB + lane
+# artifacts. ReadWriteOnce — one node only, consistent with the single
+# replica requirement.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: squadron-data
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
