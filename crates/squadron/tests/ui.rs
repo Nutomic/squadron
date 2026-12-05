@@ -1535,3 +1535,78 @@ async fn agreement_renders_on_gallery_and_runs_table() {
         "runs table must carry the per-run agreement line: {html}"
     );
 }
+
+/// Track D: /leaderboard renders the grouped table for judged runs, carries
+/// the active nav pill, uses no inline styles (strict CSP), and the nav link
+/// shows up on the other pages.
+#[tokio::test]
+async fn leaderboard_route_renders_with_nav_link() {
+    let (app, store) = app().await;
+    // Seed one judged 3-lane run: glm winner, quality 80, cost $1.00.
+    let run = store.create_run("brief", 3, 100).await.unwrap();
+    store.insert_lane(&run.id, 0, "{}").await.unwrap();
+    store
+        .start_impl(&run.id, 0, "sprite", "url", "glm-5.3-flash", 0, 0)
+        .await
+        .unwrap();
+    store
+        .start_validation(&run.id, 0, "deepseek-v4.1-flash", 0, 0)
+        .await
+        .unwrap();
+    store
+        .finish_validation(&run.id, 0, "pass", "summary", 80.0)
+        .await
+        .unwrap();
+    store
+        .finish_run(&run.id, "judged", "Winner.", 0, Some(1.0), 200)
+        .await
+        .unwrap();
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/leaderboard")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let html = body_string(res.into_body()).await;
+    for marker in [
+        "Mean winner quality",
+        "Win-rate spread",
+        "Mean judge agreement",
+        "Self-heal recoveries",
+    ] {
+        assert!(html.contains(marker), "leaderboard table header: {html}");
+    }
+    for value in [">3<", ">1<", "$1.00", ">80<", "-"] {
+        assert!(
+            html.contains(value),
+            "leaderboard row value {value}: {html}"
+        );
+    }
+    assert!(
+        !html.contains("<style") && !html.contains(r#"style=""#),
+        "strict CSP: no inline styles on the leaderboard"
+    );
+    assert!(
+        html.contains(r#"<a href="/leaderboard""#) && html.contains(r#"aria-current="page""#),
+        "leaderboard nav pill is active on /leaderboard: {html}"
+    );
+
+    // The nav link is reachable from the other pages too.
+    let res = app
+        .clone()
+        .oneshot(Request::builder().uri("/runs").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let html = body_string(res.into_body()).await;
+    assert!(
+        html.contains(r#"<a href="/leaderboard""#),
+        "nav must link to /leaderboard: {html}"
+    );
+}

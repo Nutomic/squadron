@@ -57,6 +57,8 @@ pub fn router(state: SharedState) -> Router {
         .route("/", get(index))
         .route("/runs", get(runs_page))
         .route("/runs/table", get(runs_table))
+        // Track D: cross-run quality leaderboard, grouped by agent count.
+        .route("/leaderboard", get(leaderboard_page))
         // Wave C: the dialog flow replaces the direct form submit —
         // preview is stateless, /runs (confirm) is the only persistence.
         .route("/api/preview", post(preview))
@@ -394,6 +396,63 @@ async fn runs_table(State(state): State<SharedState>) -> HtmlResponse<String> {
     let calibration = load_calibration(&state.store).await;
     let tpl = RunsTableTemplate { rows, calibration };
     HtmlResponse(tpl.render().unwrap_or_default())
+}
+
+/// Track D: quality-per-run leaderboard, one row per agent count
+/// (`runs.n_lanes`). Render-form strings are built here so the template stays
+/// dumb; the numeric work happens in `store::leaderboard`.
+#[derive(Template)]
+#[template(path = "leaderboard.html")]
+pub struct LeaderboardTemplate {
+    pub rows: Vec<LeaderboardRow>,
+}
+
+pub struct LeaderboardRow {
+    pub n_lanes: String,
+    pub runs: String,
+    pub mean_cost: String,
+    pub mean_quality: String,
+    pub win_rate_spread: String,
+    pub mean_agreement: String,
+    pub self_heals: String,
+}
+
+async fn leaderboard_page(State(state): State<SharedState>) -> HtmlResponse<String> {
+    let rows = load_leaderboard(&state.store).await;
+    let tpl = LeaderboardTemplate { rows };
+    HtmlResponse(tpl.render().unwrap_or_default())
+}
+
+/// Track D: render-form leaderboard rows (empty on any store error — the
+/// page renders its empty state instead of failing).
+async fn load_leaderboard(store: &Store) -> Vec<LeaderboardRow> {
+    match store.leaderboard().await {
+        Ok(groups) => groups
+            .into_iter()
+            .map(|g| LeaderboardRow {
+                n_lanes: g.n_lanes.to_string(),
+                runs: g.runs.to_string(),
+                mean_cost: match g.mean_cost {
+                    Some(c) => format!("${c:.2}"),
+                    None => "-".to_owned(),
+                },
+                mean_quality: match g.mean_quality {
+                    Some(q) => format!("{q:.0}"),
+                    None => "-".to_owned(),
+                },
+                win_rate_spread: match g.win_rate_spread {
+                    Some(spread) => format!("{:.0}%", spread * 100.0),
+                    None => "-".to_owned(),
+                },
+                mean_agreement: match g.mean_agreement {
+                    Some(rate) => format!("{:.0}%", rate * 100.0),
+                    None => "-".to_owned(),
+                },
+                self_heals: g.self_heals.to_string(),
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    }
 }
 
 async fn load_rows(store: &Store) -> Vec<RunRow> {

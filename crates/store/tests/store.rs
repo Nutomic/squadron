@@ -416,3 +416,162 @@ async fn validator_calibration_flags_losers_not_winners() {
     // the won side.
     assert_eq!((glm.lanes, glm.won, glm.flagged_won), (1, 1, 1));
 }
+
+/// Track D: the leaderboard groups judged runs by n_lanes with mean cost,
+/// mean winner quality, win-rate spread across winner models, mean judge
+/// agreement, and self-heal recoveries (0 when the column has not landed).
+/// Non-judged runs and runs without a winner are excluded.
+#[tokio::test]
+async fn leaderboard_groups_judged_runs_by_n_lanes() {
+    let store = Store::connect_in_memory().await.unwrap();
+    store.migrate().await.unwrap();
+
+    // Group A: two 3-lane judged runs.
+    let run_a1 = store.create_run("brief a1", 3, 100).await.unwrap();
+    for idx in 0..3 {
+        store.insert_lane(&run_a1.id, idx, "{}").await.unwrap();
+    }
+    store
+        .start_impl(&run_a1.id, 0, "sprite", "url", "glm-5.3-flash", 0, 0)
+        .await
+        .unwrap();
+    store
+        .start_impl(&run_a1.id, 1, "sprite", "url", "glm-5.3-flash", 0, 0)
+        .await
+        .unwrap();
+    store
+        .start_validation(&run_a1.id, 0, "deepseek-v4.1-flash", 0, 0)
+        .await
+        .unwrap();
+    store
+        .finish_validation(&run_a1.id, 0, "pass", "summary", 80.0)
+        .await
+        .unwrap();
+    store
+        .start_validation(&run_a1.id, 1, "deepseek-v4.1-flash", 0, 0)
+        .await
+        .unwrap();
+    store
+        .finish_validation(&run_a1.id, 1, "pass", "summary", 60.0)
+        .await
+        .unwrap();
+    store
+        .finish_run(&run_a1.id, "judged", "Winner.", 0, Some(1.0), 200)
+        .await
+        .unwrap();
+    store
+        .set_run_judge_verdicts(&run_a1.id, "[0, 0, 1]")
+        .await
+        .unwrap();
+
+    let run_a2 = store.create_run("brief a2", 3, 150).await.unwrap();
+    store.insert_lane(&run_a2.id, 0, "{}").await.unwrap();
+    store
+        .start_impl(&run_a2.id, 0, "sprite", "url", "deepseek-v4.1-flash", 0, 0)
+        .await
+        .unwrap();
+    store
+        .start_validation(&run_a2.id, 0, "deepseek-v4.1-flash", 0, 0)
+        .await
+        .unwrap();
+    store
+        .finish_validation(&run_a2.id, 0, "pass", "summary", 90.0)
+        .await
+        .unwrap();
+    store
+        .finish_run(&run_a2.id, "judged", "Winner.", 0, Some(3.0), 250)
+        .await
+        .unwrap();
+    store
+        .set_run_judge_verdicts(&run_a2.id, "[0, 0]")
+        .await
+        .unwrap();
+
+    // Third 3-lane judged run: another deepseek winner.
+    let run_a3 = store.create_run("brief a3", 3, 175).await.unwrap();
+    store.insert_lane(&run_a3.id, 0, "{}").await.unwrap();
+    store
+        .start_impl(&run_a3.id, 0, "sprite", "url", "deepseek-v4.1-flash", 0, 0)
+        .await
+        .unwrap();
+    store
+        .start_validation(&run_a3.id, 0, "deepseek-v4.1-flash", 0, 0)
+        .await
+        .unwrap();
+    store
+        .finish_validation(&run_a3.id, 0, "pass", "summary", 100.0)
+        .await
+        .unwrap();
+    store
+        .finish_run(&run_a3.id, "judged", "Winner.", 0, Some(1.0), 260)
+        .await
+        .unwrap();
+    store
+        .set_run_judge_verdicts(&run_a3.id, "[0]")
+        .await
+        .unwrap();
+
+    // Group B: one 5-lane partial run (winner among survivors still counts).
+    let run_b = store.create_run("brief b", 5, 300).await.unwrap();
+    store.insert_lane(&run_b.id, 0, "{}").await.unwrap();
+    store
+        .start_impl(&run_b.id, 0, "sprite", "url", "glm-5.3-flash", 0, 0)
+        .await
+        .unwrap();
+    store
+        .start_validation(&run_b.id, 0, "deepseek-v4.1-flash", 0, 0)
+        .await
+        .unwrap();
+    store
+        .finish_validation(&run_b.id, 0, "pass", "summary", 70.0)
+        .await
+        .unwrap();
+    store
+        .finish_run(&run_b.id, "partial", "Winner.", 0, None, 400)
+        .await
+        .unwrap();
+
+    // Excluded: a failed run with no winner, and a queued run.
+    let run_x = store.create_run("brief x", 2, 350).await.unwrap();
+    store
+        .finish_run(&run_x.id, "failed", "No winner.", 0, Some(0.5), 360)
+        .await
+        .unwrap();
+    store.create_run("brief y", 2, 360).await.unwrap();
+
+    let groups = store.leaderboard().await.unwrap();
+    assert_eq!(groups.len(), 2, "two agent-count groups");
+    assert_eq!(groups[0].n_lanes, 3);
+    assert_eq!(groups[0].runs, 3);
+    assert_eq!(groups[0].mean_cost, Some((1.0 + 3.0 + 1.0) / 3.0));
+    // Winner-lane qualities: 80, 90 and 100 — non-winner lanes never enter
+    // the mean.
+    assert_eq!(groups[0].mean_quality, Some(90.0));
+    // Winners: one glm-5.3-flash, two deepseek-v4.1-flash over 3 runs.
+    let glm_rate = 1.0 / 3.0;
+    let ds_rate = 2.0 / 3.0;
+    assert_eq!(
+        groups[0].win_rate_spread,
+        Some(ds_rate - glm_rate),
+        "spread is max minus min model win share"
+    );
+    // Agreement: 2/3, 2/2 and 1/1 -> mean 8/9.
+    assert_eq!(
+        groups[0].mean_agreement,
+        Some((2.0 / 3.0 + 1.0 + 1.0) / 3.0)
+    );
+    assert_eq!(groups[0].self_heals, 0, "column not landed -> tolerate 0");
+
+    assert_eq!(groups[1].n_lanes, 5);
+    assert_eq!(groups[1].runs, 1);
+    assert_eq!(groups[1].mean_cost, None, "partial run reported no cost");
+    assert_eq!(groups[1].mean_quality, Some(70.0));
+    assert_eq!(
+        groups[1].win_rate_spread, None,
+        "a single winner model has no spread"
+    );
+    assert_eq!(
+        groups[1].mean_agreement, None,
+        "no verdicts persisted -> no agreement data"
+    );
+}

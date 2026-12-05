@@ -721,6 +721,122 @@ impl Store {
             })
             .collect())
     }
+
+    /// Track D: cross-run leaderboard, judged runs grouped by `runs.n_lanes`.
+    /// Per group: run count, mean total cost, mean winner-lane quality,
+    /// win-rate spread across the winners' implementer models, mean judge
+    /// agreement rate (from the Track C verdicts column) and the self-heal
+    /// recoveries of the group's surviving lanes. Runtime (macro-free)
+    /// queries on purpose — the self-heal column is owned by another
+    /// migration and must degrade to 0, not fail the page (same pattern as
+    /// `latest_lane_event_of_kind`).
+    pub async fn leaderboard(&self) -> Result<Vec<LeaderboardGroup>, StoreError> {
+        use sqlx::Row;
+        let rows = sqlx::query(
+            "SELECT r.id AS run_id, r.n_lanes AS n_lanes, r.total_cost_usd AS total_cost, \
+             r.judge_verdicts_json AS verdicts_json, r.winner_lane AS winner_lane, \
+             w.val_quality AS winner_quality, w.impl_model AS winner_model \
+             FROM runs r \
+             LEFT JOIN lanes w ON w.run_id = r.id AND w.idx = r.winner_lane \
+             WHERE r.winner_lane IS NOT NULL \
+               AND r.status IN ('judged', 'partial', 'promoted') \
+             ORDER BY r.created_at ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let heals = self.self_heal_recoveries_by_run().await;
+        let mut groups: std::collections::BTreeMap<i64, LeaderboardGroup> =
+            std::collections::BTreeMap::new();
+        for row in rows {
+            let n_lanes: i64 = row.try_get("n_lanes").unwrap_or(0);
+            let run_id: String = row.try_get("run_id").unwrap_or_default();
+            let winner_lane: Option<i64> = row.try_get("winner_lane").ok();
+            let entry = groups.entry(n_lanes).or_insert_with(|| LeaderboardGroup {
+                n_lanes,
+                runs: 0,
+                mean_cost: None,
+                mean_quality: None,
+                win_rate_spread: None,
+                mean_agreement: None,
+                self_heals: 0,
+                cost_sum: 0.0,
+                cost_n: 0,
+                quality_sum: 0.0,
+                quality_n: 0,
+                agreement_sum: 0.0,
+                agreement_n: 0,
+                model_wins: std::collections::BTreeMap::new(),
+            });
+            entry.runs += 1;
+            if let Ok(Some(cost)) = row.try_get::<Option<f64>, _>("total_cost") {
+                entry.cost_sum += cost;
+                entry.cost_n += 1;
+            }
+            if let Ok(Some(quality)) = row.try_get::<Option<f64>, _>("winner_quality") {
+                entry.quality_sum += quality;
+                entry.quality_n += 1;
+            }
+            if let Ok(Some(json)) = row.try_get::<Option<String>, _>("verdicts_json") {
+                if let Some(rate) = judge_agreement(&parse_judge_verdicts(&json), winner_lane) {
+                    entry.agreement_sum += rate;
+                    entry.agreement_n += 1;
+                }
+            }
+            if let Ok(Some(model)) = row.try_get::<Option<String>, _>("winner_model") {
+                *entry.model_wins.entry(model).or_insert(0) += 1;
+            }
+            entry.self_heals += heals.get(&run_id).copied().unwrap_or(0);
+        }
+        Ok(groups
+            .into_values()
+            .map(|mut group| {
+                group.mean_cost = (group.cost_n > 0).then(|| group.cost_sum / group.cost_n as f64);
+                group.mean_quality =
+                    (group.quality_n > 0).then(|| group.quality_sum / group.quality_n as f64);
+                group.mean_agreement =
+                    (group.agreement_n > 0).then(|| group.agreement_sum / group.agreement_n as f64);
+                // Win-rate spread: how unevenly the group's wins fall across
+                // the winners' implementer models (max share minus min share).
+                // Fewer than two distinct known models means nothing to spread.
+                group.win_rate_spread = if group.model_wins.len() >= 2 {
+                    let shares = group
+                        .model_wins
+                        .values()
+                        .map(|wins| *wins as f64 / group.runs as f64);
+                    let max = shares.clone().fold(f64::MIN, f64::max);
+                    let min = shares.fold(f64::MAX, f64::min);
+                    Some(max - min)
+                } else {
+                    None
+                };
+                group
+            })
+            .collect())
+    }
+
+    /// Track D: self-heal recoveries per run — the sum of surviving lanes'
+    /// `self_heal_attempts`. The column is owned by the lane self-heal
+    /// migration; on stores where it has not landed yet the aggregate
+    /// degrades to "no recoveries" instead of failing the leaderboard.
+    async fn self_heal_recoveries_by_run(&self) -> std::collections::BTreeMap<String, i64> {
+        use sqlx::Row;
+        let Ok(rows) = sqlx::query(
+            "SELECT run_id, SUM(self_heal_attempts) AS heals FROM lanes \
+             WHERE state = 'validated' GROUP BY run_id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        else {
+            return std::collections::BTreeMap::new();
+        };
+        rows.into_iter()
+            .filter_map(|row| {
+                let run_id: Option<String> = row.try_get("run_id").ok().flatten();
+                let heals: Option<i64> = row.try_get("heals").ok().flatten();
+                run_id.map(|run_id| (run_id, heals.unwrap_or(0)))
+            })
+            .collect()
+    }
 }
 
 /// Track C: per-validator-model calibration aggregate over judged runs.
@@ -735,6 +851,37 @@ pub struct ValidatorCalibration {
     /// Lanes that finally won, and how many of them the validator flagged.
     pub won: i64,
     pub flagged_won: i64,
+}
+
+/// Track D: judged runs grouped by agent count (`runs.n_lanes`), the
+/// leaderboard row behind /leaderboard. Means are over the runs that carry
+/// the value (None when no run in the group has it — never a fabricated 0).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LeaderboardGroup {
+    /// The group's agent count.
+    pub n_lanes: i64,
+    /// Judged runs in this group.
+    pub runs: i64,
+    /// Mean total cost across the runs that report one.
+    pub mean_cost: Option<f64>,
+    /// Mean winner-lane quality across the runs that report one.
+    pub mean_quality: Option<f64>,
+    /// Max minus min share of wins held by any implementer model; None when
+    /// fewer than two distinct known models won in the group.
+    pub win_rate_spread: Option<f64>,
+    /// Mean judge agreement rate (Track C verdicts) over runs that have one.
+    pub mean_agreement: Option<f64>,
+    /// Sum of self-heal recoveries across the group's surviving lanes.
+    pub self_heals: i64,
+    // Accumulators used while aggregating; zeroed by the time callers see
+    // the struct (kept private to the store module).
+    cost_sum: f64,
+    cost_n: i64,
+    quality_sum: f64,
+    quality_n: i64,
+    agreement_sum: f64,
+    agreement_n: i64,
+    model_wins: std::collections::BTreeMap<String, usize>,
 }
 
 /// Track C: did this lane's validator report findings? A parsed report with
