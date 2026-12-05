@@ -16,6 +16,12 @@ pub struct PipelineConfig {
     /// conditions).
     pub lane_total_deadline: Duration,
     pub retries_per_lane: usize,
+    /// Track B (self-heal): after the existing retry budgets are exhausted, a
+    /// hard-failed lane gets this many recovery attempts — each destroys the
+    /// old sprite, spawns a fresh one, and re-runs the implementer phase with
+    /// the failure context injected as DATA. Review-loop stops (no progress /
+    /// revision cap) and the lane-total budget stop are never self-healed.
+    pub self_heal_attempts: usize,
     pub data_dir: std::path::PathBuf,
     pub gateway_connector_id: String,
     pub test_mode: bool,
@@ -94,6 +100,7 @@ impl Default for PipelineConfig {
             judge_deadline: Duration::from_secs(15 * 60),
             lane_total_deadline: Duration::from_secs(20 * 60),
             retries_per_lane: 1,
+            self_heal_attempts: 1,
             data_dir: std::path::PathBuf::from("/data"),
             gateway_connector_id: DEFAULT_GATEWAY_CONNECTOR_ID.to_owned(),
             test_mode: false,

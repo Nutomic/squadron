@@ -654,14 +654,28 @@ async fn failing_config_update_fails_the_lane_before_any_exec() {
         );
 
         // Every attempt was logged to lane_events (sanitized output capture).
+        // Track B (self-heal): the sprite-infra config failure hard-fails the
+        // lane, which gets ONE fresh-sprite recovery cycle — 3 bounded config
+        // attempts per cycle, 6 total. The re-run also fails (the mock fails
+        // every config update) and the lane fails terminally.
+        assert_eq!(
+            lane.self_heal_attempts, 1,
+            "the config failure cycle must count exactly one self-heal: {lane:?}"
+        );
         let events = store.list_lane_events(&run.id, lane.idx).await.unwrap();
         let attempt_logs = events
             .iter()
             .filter(|ev| ev.kind == "log" && ev.payload.contains("url-auth config update attempt"))
             .count();
         assert_eq!(
-            attempt_logs, 3,
-            "all 3 config update attempts must be logged: {events:?}"
+            attempt_logs, 6,
+            "3 config update attempts per cycle (1 self-heal re-run) must be logged: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|ev| ev.kind == "self_heal" && ev.payload.contains("self-heal attempt 1")),
+            "the fresh-sprite recovery must be logged: {events:?}"
         );
     }
 
@@ -680,7 +694,9 @@ async fn failing_config_update_fails_the_lane_before_any_exec() {
         "the failed lane sprite must be destroyed: {:?}",
         state.sprites.keys().collect::<Vec<_>>()
     );
-    // The config update was retried 3 times (bounded) for the lane sprite.
+    // The config update was retried 3 times (bounded) per lane cycle; Track B
+    // adds one self-heal cycle on a fresh sprite with the same deterministic
+    // name, for 6 total calls per lane sprite.
     let seg: String = short_run_id(&run.id)
         .chars()
         .map(|c| c.to_ascii_lowercase())
@@ -694,8 +710,8 @@ async fn failing_config_update_fails_the_lane_before_any_exec() {
             .filter(|e| *e == &format!("config {name}"))
             .count();
         assert_eq!(
-            config_calls, 3,
-            "the config update must be retried 3 times (bounded) for {name}"
+            config_calls, 6,
+            "3 bounded config updates per cycle (2 cycles) for {name}"
         );
     }
 

@@ -22,6 +22,9 @@ pub struct Lane {
     pub impl_url: Option<String>,
     pub state: String,
     pub revisions: i64,
+    /// Track B (self-heal): how many times the lane hard-failed and was
+    /// recovered by a fresh-sprite re-run of the implementer phase.
+    pub self_heal_attempts: i64,
     pub impl_model: Option<String>,
     pub impl_summary: Option<String>,
     pub impl_files: Option<i64>,
