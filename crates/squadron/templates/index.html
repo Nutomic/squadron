@@ -7,33 +7,25 @@
 <section class="border-b border-base-300 bg-base-200/60">
   <form id="launch-form" class="max-w-7xl mx-auto px-4 py-3 flex flex-col gap-2 w-full">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <div class="flex flex-wrap lg:flex-nowrap items-stretch gap-2">
+    <div class="flex flex-col gap-2 w-full">
       <textarea id="brief" name="brief" rows="2" required
-        class="textarea textarea-bordered flex-1 min-w-[280px] bg-base-100 border-[#E4E4E7] rounded-lg text-sm leading-relaxed placeholder:text-base-content/60 focus:border-primary focus:outline-none resize-y"
+        class="textarea textarea-bordered w-full bg-base-100 border-[#E4E4E7] rounded-lg text-sm leading-relaxed placeholder:text-base-content/60 focus:border-primary focus:outline-none resize-none"
         placeholder="Describe the web project to build — one prompt, N parallel lanes, a judge crowns the winner."
         title="The planner splits &quot;or&quot;s and counts into parallel worker prompts — each is one lane building in its own folder copy."></textarea>
-      <div class="flex flex-col gap-2 lg:w-[340px] flex-none">
+      <div class="flex flex-wrap lg:flex-nowrap items-center gap-2">
         <input id="target-dir" name="target_dir" type="text" spellcheck="false"
           placeholder="Target folder (optional) — /path/to/web/project"
-          class="input input-bordered input-sm bg-base-100 border-[#E4E4E7] rounded-lg focus:border-primary focus:outline-none" />
-        <div class="flex items-center gap-2">
-          <select id="lane-count" name="lane_count"
-            class="select select-bordered select-sm flex-1 bg-base-100 border-[#E4E4E7] rounded-lg focus:border-primary focus:outline-none"
-            title="auto — the planner decides; an explicit number locks the lane count">
-            <option value="auto">lanes: auto</option>
-            {% for count in lane_counts %}
-            <option value="{{ count.value }}">{{ count.label }}</option>
-            {% endfor %}
-          </select>
-          <button type="submit" class="btn btn-primary btn-sm rounded-full px-6 font-semibold border-0 flex-none">Launch run</button>
-        </div>
+          class="input input-bordered input-sm flex-1 min-w-[240px] bg-base-100 border-[#E4E4E7] rounded-lg focus:border-primary focus:outline-none" />
+        <select id="lane-count" name="lane_count"
+          class="select select-bordered select-sm w-40 bg-base-100 border-[#E4E4E7] rounded-lg focus:border-primary focus:outline-none"
+          title="auto — the planner decides; an explicit number locks the lane count">
+          <option value="auto">lanes: auto</option>
+          {% for count in lane_counts %}
+          <option value="{{ count.value }}">{{ count.label }}</option>
+          {% endfor %}
+        </select>
+        <button type="submit" class="btn btn-primary btn-sm rounded-full px-6 font-semibold border-0 flex-none">Launch run</button>
       </div>
-    </div>
-    <div class="flex flex-wrap gap-1.5 items-center -mt-0.5">
-      <span class="label-meta !text-[10px] mr-0.5">Samples</span>
-      {% for brief in briefs %}
-      <button type="button" class="chip-sample !text-[11px] !py-0.5 !px-2" data-brief="{{ brief.text }}" title="{{ brief.text }}">{{ brief.short }}</button>
-      {% endfor %}
     </div>
   </form>
   <!-- Wave C: prompt-editing dialog island (preview + confirm, client-side) -->

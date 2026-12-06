@@ -40,21 +40,6 @@ fn is_terminal_status(status: &str) -> bool {
     matches!(status, "judged" | "partial" | "failed" | "promoted")
 }
 
-/// F28: the samples demo the decomposition features — explicit counts and
-/// "or"-alternatives become one parallel worker per item.
-const SAMPLE_BRIEFS: [&str; 3] = [
-    "Build a Netscape-era 1996 homepage in 5 different color schemes.",
-    "Marketing site for a fictional Sprite product in Svelte or React.",
-    "Make a playable Pong, Tetris, or Space Invaders arcade game.",
-];
-
-/// Review F15 #3: complete short chip labels (never truncation ellipses).
-const SAMPLE_SHORTS: [&str; 3] = [
-    "Netscape homepage ×5 colors",
-    "Sprite marketing site (Svelte or React)",
-    "Pong or Tetris or Space Invaders",
-];
-
 pub fn router(state: SharedState) -> Router {
     Router::new()
         .route("/", get(index))
@@ -104,17 +89,11 @@ pub fn router(state: SharedState) -> Router {
 #[derive(Template)]
 #[template(path = "index.html")]
 pub struct IndexTemplate {
-    pub briefs: Vec<Brief>,
     /// Decision 9: the lane-count dropdown next to the prompt input —
     /// `auto` (decomposition decides) plus explicit 1–8.
     pub lane_counts: Vec<LaneCountOption>,
     /// Review F3 #3: double-submit CSRF token, also set as a cookie.
     pub csrf_token: String,
-}
-
-pub struct Brief {
-    pub text: String,
-    pub short: String,
 }
 
 /// One lane-count dropdown option: `auto` first (rendered statically in the
@@ -133,14 +112,6 @@ async fn index(State(state): State<SharedState>) -> Response {
     }
     let token = csrf::new_token();
     let tpl = IndexTemplate {
-        briefs: SAMPLE_BRIEFS
-            .iter()
-            .zip(SAMPLE_SHORTS)
-            .map(|(b, short)| Brief {
-                text: b.to_string(),
-                short: short.to_string(),
-            })
-            .collect(),
         lane_counts: (1..=MAX_WORKERS)
             .map(|n| LaneCountOption {
                 value: n,
