@@ -1,4 +1,5 @@
 use sqlx::sqlite::{SqlitePool, SqlitePoolOptions};
+use std::str::FromStr;
 
 use crate::ids::new_run_id;
 use crate::{Lane, LaneEvent, Run, StoreError};
@@ -45,9 +46,17 @@ pub struct Store {
 
 impl Store {
     pub async fn connect(url: &str) -> Result<Self, StoreError> {
-        Ok(Self {
-            pool: SqlitePool::connect(url).await?,
-        })
+        // WAL + a generous busy timeout: the pipeline writes continuously
+        // while a run is active, and readers must never observe transient
+        // SQLITE_BUSY as "row missing" (the 404-during-running bug).
+        let options = sqlx::sqlite::SqliteConnectOptions::from_str(url)?
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .busy_timeout(std::time::Duration::from_secs(10));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(10)
+            .connect_with(options)
+            .await?;
+        Ok(Self { pool })
     }
 
     pub async fn connect_in_memory() -> Result<Self, StoreError> {
