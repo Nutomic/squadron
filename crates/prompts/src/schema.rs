@@ -288,6 +288,47 @@ pub fn gate(role: Role, raw: &str) -> Result<Value, SchemaError> {
 /// The validator report fields that must be arrays of strings.
 const VALIDATOR_LIST_FIELDS: [&str; 3] = ["features", "bugs", "security"];
 
+/// Find the last balanced `{...}` object in `raw` (markdown fences, chat
+/// chatter, and reasoning wrappers tolerated): scan backwards from the last
+/// `}`, tracking brace depth to the matching `{`. serde validation of the
+/// candidate happens in the caller, so a mis-detected span simply fails and
+/// the gate rejects as before.
+fn salvage_json(raw: &str) -> Option<&str> {
+    let bytes = raw.as_bytes();
+    let Some(mut end) = raw.rfind('}') else {
+        return None;
+    };
+    while end > 0 {
+        let mut depth = 0usize;
+        let mut start = None;
+        let mut i = end;
+        loop {
+            match bytes[i] {
+                b'}' => depth += 1,
+                b'{' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        start = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            if i == 0 {
+                break;
+            }
+            i -= 1;
+        }
+        if let Some(s) = start {
+            return Some(&raw[s..=end]);
+        }
+        // The last `}` had no balanced partner (e.g. trailing prose) — try
+        // the previous one.
+        end = raw[..end].rfind('}')?;
+    }
+    None
+}
+
 /// Repair a bare-string `features`/`bugs`/`security` into a single-entry
 /// array (bounded repair) so lenient model output still conforms to the
 /// array schema. Non-string values pass through untouched.
@@ -379,8 +420,19 @@ pub fn gate_with_options(
     raw: &str,
     options: &GateOptions,
 ) -> Result<Value, SchemaError> {
-    let value: Value =
-        serde_json::from_str(raw).map_err(|error| SchemaError::InvalidJson(error.to_string()))?;
+    let value: Value = serde_json::from_str(raw).or_else(|_| {
+        // Reasoning models (e.g. GLM-5.3-Flash via some providers) wrap
+        // the JSON in ```json fences or chatter. Salvage the last
+        // balanced {...} object before rejecting the output outright.
+        salvage_json(raw)
+            .ok_or(SchemaError::InvalidJson(
+                "no parseable JSON object found in the response".to_owned(),
+            ))
+            .and_then(|candidate| {
+                serde_json::from_str(candidate)
+                    .map_err(|error| SchemaError::InvalidJson(error.to_string()))
+            })
+    })?;
     // F18 (run hS9b9gsiSJKxeAgBcaYcHQ): the validator report arrays must be
     // arrays of strings. A bare string (the old lenient shape) is repaired
     // into a single-entry array so an otherwise-good report survives the
