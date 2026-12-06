@@ -12,7 +12,7 @@ use serde_json::Value;
 use store::{now_ms, Run, Store};
 use tokio::sync::OwnedSemaphorePermit;
 
-use crate::agent::AgentInvocation;
+use crate::agent::{AgentInvocation, AgentOutput};
 use crate::artifacts;
 use crate::config::{ms_after, PipelineConfig};
 use crate::decompose::{self, MAX_DECOMPOSE_CASES};
@@ -20,6 +20,7 @@ use crate::evidence;
 use crate::judge;
 use crate::lane::LaneState;
 use crate::lane_dir;
+use crate::lane_server;
 use crate::queue;
 use crate::screenshot::ScreenshotQueue;
 use crate::slots::SlotSemaphore;
@@ -1271,6 +1272,7 @@ async fn run_implementer(
 ) -> Result<ImplRunResult, String> {
     // The lane's on-disk folder copy is the agent's workdir.
     let workdir = lane_local_path(ctx, run_id, idx).await?;
+    let transcript_dir = artifacts::lane_artifacts_dir(&ctx.config, run_id, idx);
     let invocation = AgentInvocation {
         mode: harness,
         role,
@@ -1279,11 +1281,13 @@ async fn run_implementer(
         prompt,
         workdir: &workdir,
         timeout: ctx.config.impl_deadline,
+        transcript_dir: Some(&transcript_dir),
     };
     let out = invocation
         .run()
         .await
         .map_err(|e| format!("implementer: {e}"))?;
+    log_agent_transcript(ctx, run_id, idx, role, &out).await;
     let _ = ctx
         .store
         .append_lane_event(
@@ -1345,6 +1349,35 @@ async fn run_implementer(
         cost_usd: out.cost_usd,
         console_tail: tail_4k(&stdout),
     })
+}
+
+/// Log the persisted loop transcript (the agent seam writes the file next to
+/// the lane's artifacts) into the lane's event evidence: a bounded pointer
+/// (step count + path), never the payload itself.
+async fn log_agent_transcript(
+    ctx: &PipelineCtx,
+    run_id: &str,
+    idx: i64,
+    role: Role,
+    out: &AgentOutput,
+) {
+    if let Some(path) = &out.transcript_path {
+        let _ = ctx
+            .store
+            .append_lane_event(
+                run_id,
+                idx,
+                now_ms(),
+                "log",
+                &format!(
+                    "agent[{}] transcript: {} steps -> {}",
+                    role.as_str(),
+                    out.transcript.len(),
+                    path.display()
+                ),
+            )
+            .await;
+    }
 }
 
 /// The lane's on-disk folder copy (the agent workdir), from the DB row.
@@ -1497,8 +1530,28 @@ async fn run_validator(
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("lane {idx} missing"))?;
-    let evidence =
-        evidence::gather_validator_evidence(tarball_bytes, lane.impl_url.as_deref()).await;
+    // Squadron Lab (step 3): the validator addresses the LOCAL site at
+    // 127.0.0.1:<lane port>. The test-only command harness skips the live
+    // path entirely (its canned output needs no site). Real mode: reuse a
+    // live lane server when one exists, else start a simple ephemeral
+    // instance from the stored run_command (start/probe/stop — the TTL
+    // manager is step 4), and capture a screenshot of the live site with the
+    // bare system Chromium (capture crate, binary from the env).
+    let site = if matches!(harness, HarnessMode::Command { .. }) {
+        None
+    } else {
+        lane_server::ensure_lane_site(&ctx.store, run_id, idx, &workdir, lane.impl_url.as_deref())
+            .await
+    };
+    let site_url = site.as_ref().map(|s| s.url.clone());
+    let mut evidence =
+        evidence::gather_validator_evidence(tarball_bytes, site_url.as_deref()).await;
+    let screenshot_note =
+        capture_validator_screenshot(&ctx.config, run_id, idx, site_url.as_deref()).await;
+    evidence.push_str(&prompts::data_block(
+        "validator-screenshot",
+        &screenshot_note,
+    ));
     let _ = ctx
         .store
         .append_lane_event(
@@ -1507,18 +1560,19 @@ async fn run_validator(
             now_ms(),
             "log",
             &format!(
-                "validator evidence gathered ({} bytes, embedded as DATA)",
+                "validator evidence gathered ({} bytes, embedded as DATA); screenshot: {screenshot_note}",
                 evidence.len()
             ),
         )
         .await;
     let prompt = prompts::validator_prompt(
         impl_summary,
-        lane.impl_url.as_deref().unwrap_or(""),
+        site_url.as_deref().unwrap_or(""),
         &workdir.to_string_lossy(),
         &evidence,
     );
     let model = ctx.config.validator_model.clone();
+    let transcript_dir = artifacts::lane_artifacts_dir(&ctx.config, run_id, idx);
     let invocation = AgentInvocation {
         mode: harness,
         role: Role::Validator,
@@ -1527,11 +1581,15 @@ async fn run_validator(
         prompt: &prompt,
         workdir: &workdir,
         timeout: ctx.config.val_deadline,
+        transcript_dir: Some(&transcript_dir),
     };
     let out = invocation
         .run()
         .await
         .map_err(|e| format!("validator: {e}"))?;
+    log_agent_transcript(ctx, run_id, idx, Role::Validator, &out).await;
+    // The ephemeral lane server (if the validator started one) stops here:
+    // the LaneSite handle drops at the end of this function.
     let _ = ctx
         .store
         .append_lane_event(
@@ -1586,6 +1644,48 @@ async fn run_validator(
         cost_usd: out.cost_usd,
         report: parsed,
     })
+}
+
+/// Squadron Lab (step 3): screenshot the live lane site with the bare system
+/// Chromium (capture crate; binary from `SQUADRON_CHROMIUM` or the common
+/// system paths). The frame lands next to the lane's artifacts and its note
+/// travels to the validator as a DATA block — capture problems are visible
+/// evidence, never silently swallowed.
+async fn capture_validator_screenshot(
+    cfg: &PipelineConfig,
+    run_id: &str,
+    idx: i64,
+    url: Option<&str>,
+) -> String {
+    let Some(url) = url else {
+        return "(not captured: the lane has no live site URL)".to_owned();
+    };
+    let dir = artifacts::lane_artifacts_dir(cfg, run_id, idx);
+    let _ = artifacts::ensure_dir(&dir).await;
+    let dest = dir.join("validator.png");
+    let binary = match capture::locate(None) {
+        Ok(binary) => Some(binary),
+        Err(e) => return format!("failed: {e}"),
+    };
+    let mut request = capture::CaptureRequest::new(url, dest.clone());
+    request.binary = binary;
+    // The capture wrapper is synchronous (std::process); keep it off the
+    // async runtime's workers.
+    let result = tokio::task::spawn_blocking(move || capture::capture(&request)).await;
+    match result {
+        Ok(Ok(())) => {
+            let bytes = tokio::fs::metadata(&dest)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
+            format!(
+                "captured: {} ({bytes} bytes; shows the lane site as served during validation)",
+                dest.display()
+            )
+        }
+        Ok(Err(e)) => format!("failed: {}", util::sanitize_excerpt(&e.to_string(), 300)),
+        Err(e) => format!("failed: capture task join error: {e}"),
+    }
 }
 
 /// #12: load each validated lane's rendered screenshot (if any) and return it

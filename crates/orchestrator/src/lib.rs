@@ -6,6 +6,7 @@ pub mod evidence;
 pub mod judge;
 pub mod lane;
 pub mod lane_dir;
+pub mod lane_server;
 pub mod net;
 pub mod pipeline;
 pub mod queue;
