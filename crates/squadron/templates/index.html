@@ -28,8 +28,14 @@
     <p class="text-[13px] text-base-content/65">The planner splits "or"s and counts into parallel worker prompts, each editable before launch — every worker is one parallel lane building in its own folder copy.</p>
 
     <div class="flex flex-wrap items-end justify-end gap-5 border-t border-base-300 pt-5">
-      <div class="flex flex-col gap-1">
-        <label class="label-meta" for="lane-count">Lanes</label>
+    <div class="flex flex-col gap-1">
+      <label class="label-meta" for="target-dir">Target folder (optional)</label>
+      <input id="target-dir" name="target_dir" type="text" spellcheck="false"
+        placeholder="/absolute/path/to/web/project"
+        class="input input-bordered input-sm bg-base-100 border-[#E4E4E7] rounded-lg w-72 focus:border-primary focus:outline-none" />
+    </div>
+    <div class="flex flex-col gap-1">
+      <label class="label-meta" for="lane-count">Lanes</label>
         <select id="lane-count" name="lane_count"
           class="select select-bordered select-sm bg-base-100 border-[#E4E4E7] rounded-lg focus:border-primary focus:outline-none">
           <option value="auto">auto — the planner decides</option>

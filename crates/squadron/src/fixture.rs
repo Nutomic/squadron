@@ -206,11 +206,14 @@ async fn fixture_lanes() -> Response {
             is_winner: snap.run.winner_lane == Some(lane.idx),
             detail_url: format!("/__fixtures/lane/{}", lane.idx),
             source_url: "/__fixtures/source/0".to_owned(),
+            seedable: false,
         })
         .collect();
     let tpl = LanesTemplate {
         status: snap.run.status.clone(),
         lanes_url: "/__fixtures/lanes".to_owned(),
+        run_id: snap.run.id.clone(),
+        seed_csrf: String::new(),
         lanes,
     };
     Html(tpl.render().unwrap_or_default()).into_response()

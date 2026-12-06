@@ -20,7 +20,9 @@ pub use agent::AgentMode;
 pub use config::PipelineConfig;
 pub use decompose::{decompose_brief, DecomposeOutcome, MAX_DECOMPOSE_CASES};
 pub use lane_dir::lane_dir;
-pub use pipeline::{start_run, start_run_cases, HarnessMode, PipelineCtx, RunRequest};
+pub use pipeline::{
+    start_chained_run, start_run, start_run_cases, HarnessMode, PipelineCtx, RunRequest,
+};
 pub use queue::LaneQueue;
 pub use screenshot::{render_dest, HubRegistry, ScreenshotQueue, StatusProbe};
 pub use slots::SlotSemaphore;

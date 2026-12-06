@@ -69,6 +69,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/runs/cards", get(runs_cards))
         .route("/api/preview", post(preview))
         .route("/runs", post(confirm))
+        .route("/runs/seed", post(seed_run))
         // Decision 7: the lanes view (run page) — the poll doubles as the
         // lifecycle TTL heartbeat for the run's lane servers.
         .route("/{run_id}", get(lanes_page))
@@ -661,6 +662,10 @@ pub struct LanesTemplate {
     /// The fragment's own poll target: after the outerHTML swap the new root
     /// re-carries the polling attributes, so the 5s heartbeat never stops.
     pub lanes_url: String,
+    pub run_id: String,
+    /// Decision 6: fresh double-submit CSRF token for the per-lane
+    /// "continue from this lane" forms (also set as a cookie on the response).
+    pub seed_csrf: String,
     pub lanes: Vec<LaneCardView>,
 }
 
@@ -690,6 +695,9 @@ pub struct LaneCardView {
     pub is_winner: bool,
     pub detail_url: String,
     pub source_url: String,
+    /// Decision 6: the lane has a folder copy on disk — "continue from this
+    /// lane" is offered.
+    pub seedable: bool,
 }
 
 /// Lane state → chip class for the lanes cards.
@@ -763,12 +771,100 @@ async fn lanes_fragment(State(state): State<SharedState>, Path(run_id): Path<Str
         }
     }
     let lanes = build_lane_cards(&state, &run).await;
+    // Decision 6: fresh double-submit token for the per-lane seed forms —
+    // also set as a cookie so the POST /runs/seed check passes.
+    let seed_csrf = crate::csrf::new_token();
     let tpl = LanesTemplate {
         status: run.status.clone(),
         lanes_url: format!("/{}/lanes", run.id),
+        run_id: run.id.clone(),
+        seed_csrf,
         lanes,
     };
-    HtmlResponse(tpl.render().unwrap_or_default()).into_response()
+    let mut response = HtmlResponse(tpl.render().unwrap_or_default()).into_response();
+    let (name, value) = crate::csrf::set_cookie_header(&tpl.seed_csrf);
+    response.headers_mut().insert(name, value);
+    response
+}
+
+/// Decision 6: seed a follow-up run from a manually kept lane — the human
+/// override of the judge's winner. The new run is chained (`base_run_id` =
+/// the seed run, `chain_id` inherited from the parent chain or the parent id
+/// when the parent is a root) and its ONE lane starts from the kept lane's
+/// folder copy. Form-encoded (no inline JS under strict CSP); the CSRF token
+/// rides the lanes fragment that rendered the button (double-submit cookie).
+#[derive(Deserialize)]
+struct SeedForm {
+    run_id: String,
+    lane_idx: i64,
+    csrf_token: Option<String>,
+}
+
+async fn seed_run(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    axum::Form(form): axum::Form<SeedForm>,
+) -> Response {
+    if !csrf::check(&headers, form.csrf_token.as_deref()) {
+        return (StatusCode::FORBIDDEN, "invalid or missing CSRF token").into_response();
+    }
+    if !valid_id(&form.run_id) {
+        return not_found();
+    }
+    let Some(parent) = get_run(&state, &form.run_id).await else {
+        return not_found();
+    };
+    let Ok(lanes) = state.store.list_lanes(&parent.id).await else {
+        return not_found();
+    };
+    let Some(lane) = lanes.iter().find(|lane| lane.idx == form.lane_idx) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "no such lane in the seed run".to_owned(),
+        )
+            .into_response();
+    };
+    let Some(raw_path) = lane
+        .local_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "lane has no folder copy to continue from".to_owned(),
+        )
+            .into_response();
+    };
+    let target_dir = std::path::PathBuf::from(raw_path);
+    if !target_dir.is_dir() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "the lane's folder copy is gone from disk".to_owned(),
+        )
+            .into_response();
+    }
+    let chain_id = parent
+        .chain_id
+        .clone()
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| parent.id.clone());
+    match state
+        .start_chained_run(
+            parent.brief.clone(),
+            target_dir,
+            parent.id.clone(),
+            chain_id,
+        )
+        .await
+    {
+        Ok(run) => (
+            StatusCode::SEE_OTHER,
+            [(header::LOCATION, format!("/{}", run.id))],
+        )
+            .into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e).into_response(),
+    }
 }
 
 /// Lazy start trigger: background-start every lane of the run that plausibly
@@ -834,6 +930,7 @@ async fn build_lane_cards(state: &AppState, run: &Run) -> Vec<LaneCardView> {
             is_winner: run.winner_lane == Some(lane.idx),
             detail_url: format!("/{}/lane/{}", run.id, lane.idx),
             source_url: format!("/{}/source/{}", run.id, lane.idx),
+            seedable: has_copy && state.launch_pipeline,
         });
     }
     cards

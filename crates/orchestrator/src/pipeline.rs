@@ -246,6 +246,55 @@ pub async fn start_run(ctx: Arc<PipelineCtx>, req: RunRequest) -> Result<Run, St
 /// count is `cases.len()`; the caller owns validation (web confirm enforces
 /// the 1..=MAX_WORKERS cap, so the 2..=10 `validate_n` range does NOT apply
 /// here — a single-worker submission is valid).
+/// Squadron Lab decision 6: a follow-up run seeded from a previous run's
+/// manually kept lane. One run row (chained: `base_run_id` = the seed source,
+/// `chain_id` = the parent's chain or the parent id when the parent is a
+/// root), ONE lane whose folder copy is the kept lane's tree, and the parent
+/// brief as the case prompt. The human override replaces the judge's winner
+/// choice as the next generation's starting point.
+pub async fn start_chained_run(
+    ctx: Arc<PipelineCtx>,
+    brief: &str,
+    harness: HarnessMode,
+    target_dir: std::path::PathBuf,
+    base_run_id: &str,
+    chain_id: &str,
+) -> Result<Run, String> {
+    if base_run_id.is_empty() || chain_id.is_empty() {
+        return Err("seed origin (base_run_id, chain_id) is required".to_owned());
+    }
+    let created = now_ms();
+    let run = ctx
+        .store
+        .create_chained_run(brief, 1, created, base_run_id, chain_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(reg) = &ctx.hub_registry {
+        let mut hubs = reg.write().await;
+        hubs.insert(run.id.clone(), ctx.sse.clone());
+    }
+    let cases = vec![serde_json::json!({
+        "label": "continued lane",
+        "impl_prompt": brief,
+    })];
+    launch_run_cases(
+        &ctx,
+        &run.id,
+        &cases,
+        harness,
+        Some(target_dir),
+        None,
+        &[],
+        None,
+    )
+    .await?;
+    ctx.store
+        .get_run(&run.id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "run missing".to_owned())
+}
+
 pub async fn start_run_cases(
     ctx: Arc<PipelineCtx>,
     brief: &str,

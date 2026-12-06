@@ -54,6 +54,18 @@
           <a href="{{ live }}" target="_blank" rel="noopener noreferrer" class="btn btn-outline btn-xs rounded-full border-base-300 hover:border-primary hover:text-primary">live</a>
           {% endif %}
         </div>
+        {% if lane.seedable %}
+        <!-- Decision 6: manual pick — continue the chain from THIS lane,
+             overriding the judge's winner. Form post (no inline JS, strict CSP). -->
+        <form method="post" action="/runs/seed" class="mt-1">
+          <input type="hidden" name="csrf_token" value="{{ seed_csrf }}">
+          <input type="hidden" name="run_id" value="{{ run_id }}">
+          <input type="hidden" name="lane_idx" value="{{ lane.idx }}">
+          <button type="submit"
+            class="btn btn-outline btn-xs rounded-full border-base-300 hover:border-primary hover:text-primary"
+            title="Start a follow-up run seeded from this lane's folder copy (chain continues to the right)">continue from this lane →</button>
+        </form>
+        {% endif %}
       </div>
     </div>
     {% endfor %}

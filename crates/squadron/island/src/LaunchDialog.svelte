@@ -15,6 +15,9 @@
   let error = $state('');
   let brief = $state('');
   let laneCount = $state(undefined);
+  // Squadron Lab: the local web project this run iterates on (optional —
+  // without it the lanes start from empty folder copies).
+  let targetDir = $state('');
   let cases = $state([]);
   let dialogEl = $state(null);
   let previewAbort = null;
@@ -43,6 +46,7 @@
     const select = document.getElementById('lane-count');
     const raw = select?.value ?? 'auto';
     laneCount = raw === 'auto' ? undefined : Number(raw);
+    targetDir = document.getElementById('target-dir')?.value?.trim() ?? '';
     previewAbort?.abort();
     const controller = new AbortController();
     previewAbort = controller;
@@ -54,7 +58,12 @@
       const res = await fetch('/api/preview', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ brief, lane_count: laneCount, csrf_token: csrfToken ?? '' }),
+        body: JSON.stringify({
+          brief,
+          lane_count: laneCount,
+          target_dir: targetDir || undefined,
+          csrf_token: csrfToken ?? ''
+        }),
         signal: controller.signal
       });
       if (!res.ok) {
@@ -104,6 +113,7 @@
         body: JSON.stringify({
           brief,
           lane_count: laneCount,
+          target_dir: targetDir || undefined,
           csrf_token: csrfToken ?? '',
           cases: cases.map((c) => ({ label: c.label, impl_prompt: c.impl_prompt }))
         })

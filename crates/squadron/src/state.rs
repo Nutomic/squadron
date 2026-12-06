@@ -189,6 +189,25 @@ impl AppState {
         orchestrator::start_run_cases(ctx, &brief, cases, harness, target_dir, None).await
     }
 
+    /// Decision 6: a follow-up run seeded from a manually kept lane — one
+    /// lane, chained to the seed run, starting from the kept lane's folder
+    /// copy. The human override of the judge's winner.
+    pub async fn start_chained_run(
+        &self,
+        brief: String,
+        target_dir: PathBuf,
+        base_run_id: String,
+        chain_id: String,
+    ) -> Result<Run, String> {
+        let harness = self.pipeline_harness.clone();
+        if !self.launch_pipeline {
+            return Err("pipeline launch disabled — cannot seed a chained run".to_owned());
+        }
+        let ctx = self.build_ctx().await;
+        orchestrator::start_chained_run(ctx, &brief, harness, target_dir, &base_run_id, &chain_id)
+            .await
+    }
+
     /// Shared per-run pipeline context: a fresh SSE hub (registered under the
     /// run id by the pipeline), shared store/LLM/slots/screenshots/queue. The
     /// machine LLM and the model selection are built fresh from the SQLite
