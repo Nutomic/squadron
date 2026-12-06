@@ -2,57 +2,45 @@
 {% block title %}Squadron Lab — one prompt, N lanes, one winner{% endblock %}
 {% block header_cta %}{% endblock %}
 {% block content %}
-<section class="bg-base-200 border-b border-base-300">
-  <div class="max-w-2xl mx-auto px-4 pt-10 pb-8">
-    <h1 class="text-3xl font-semibold tracking-tight leading-tight">Describe your project</h1>
-    <p class="mt-2 text-[15px] text-base-content/65">One prompt, N lanes build it in parallel on this machine. A judge crowns the winner.</p>
-  </div>
-</section>
-
-<section class="max-w-2xl mx-auto px-4 py-8 w-full">
-  <form id="launch-form" class="card bg-base-100 border border-base-300 rounded-xl p-6 flex flex-col gap-5">
+<!-- Desktop-app layout: a single compact command bar (prompt + target +
+     lanes + launch, side by side), runs grid fills the rest of the screen. -->
+<section class="border-b border-base-300 bg-base-200/60">
+  <form id="launch-form" class="max-w-7xl mx-auto px-4 py-3 flex flex-col gap-2 w-full">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <div>
-      <label class="label-meta" for="brief">Project prompt</label>
-      <textarea id="brief" name="brief" rows="6" required
-        class="textarea textarea-bordered w-full mt-2 bg-base-100 border-[#E4E4E7] rounded-lg text-sm leading-relaxed placeholder:text-base-content/70 focus:border-primary focus:outline-none"
-        placeholder="Describe the web project to build — audience, features, tone."></textarea>
-    </div>
-
-    <div class="flex flex-wrap gap-2 items-center">
-      <span class="label-meta mr-1">Samples</span>
-      {% for brief in briefs %}
-      <button type="button" class="chip-sample" data-brief="{{ brief.text }}" title="{{ brief.text }}">{{ brief.short }}</button>
-      {% endfor %}
-    </div>
-    <p class="text-[13px] text-base-content/65">The planner splits "or"s and counts into parallel worker prompts, each editable before launch — every worker is one parallel lane building in its own folder copy.</p>
-
-    <div class="flex flex-wrap items-end justify-end gap-5 border-t border-base-300 pt-5">
-    <div class="flex flex-col gap-1">
-      <label class="label-meta" for="target-dir">Target folder (optional)</label>
-      <input id="target-dir" name="target_dir" type="text" spellcheck="false"
-        placeholder="/absolute/path/to/web/project"
-        class="input input-bordered input-sm bg-base-100 border-[#E4E4E7] rounded-lg w-72 focus:border-primary focus:outline-none" />
-    </div>
-    <div class="flex flex-col gap-1">
-      <label class="label-meta" for="lane-count">Lanes</label>
-        <select id="lane-count" name="lane_count"
-          class="select select-bordered select-sm bg-base-100 border-[#E4E4E7] rounded-lg focus:border-primary focus:outline-none">
-          <option value="auto">auto — the planner decides</option>
-          {% for count in lane_counts %}
-          <option value="{{ count.value }}">{{ count.label }}</option>
-          {% endfor %}
-        </select>
+    <div class="flex flex-wrap lg:flex-nowrap items-stretch gap-2">
+      <textarea id="brief" name="brief" rows="2" required
+        class="textarea textarea-bordered flex-1 min-w-[280px] bg-base-100 border-[#E4E4E7] rounded-lg text-sm leading-relaxed placeholder:text-base-content/60 focus:border-primary focus:outline-none resize-y"
+        placeholder="Describe the web project to build — one prompt, N parallel lanes, a judge crowns the winner."
+        title="The planner splits &quot;or&quot;s and counts into parallel worker prompts — each is one lane building in its own folder copy."></textarea>
+      <div class="flex flex-col gap-2 lg:w-[340px] flex-none">
+        <input id="target-dir" name="target_dir" type="text" spellcheck="false"
+          placeholder="Target folder (optional) — /path/to/web/project"
+          class="input input-bordered input-sm bg-base-100 border-[#E4E4E7] rounded-lg focus:border-primary focus:outline-none" />
+        <div class="flex items-center gap-2">
+          <select id="lane-count" name="lane_count"
+            class="select select-bordered select-sm flex-1 bg-base-100 border-[#E4E4E7] rounded-lg focus:border-primary focus:outline-none"
+            title="auto — the planner decides; an explicit number locks the lane count">
+            <option value="auto">lanes: auto</option>
+            {% for count in lane_counts %}
+            <option value="{{ count.value }}">{{ count.label }}</option>
+            {% endfor %}
+          </select>
+          <button type="submit" class="btn btn-primary btn-sm rounded-full px-6 font-semibold border-0 flex-none">Launch run</button>
+        </div>
       </div>
-      <button type="submit" class="btn btn-primary rounded-full px-7 font-semibold border-0">Launch run</button>
+    </div>
+    <div class="flex flex-wrap gap-1.5 items-center -mt-0.5">
+      <span class="label-meta !text-[10px] mr-0.5">Samples</span>
+      {% for brief in briefs %}
+      <button type="button" class="chip-sample !text-[11px] !py-0.5 !px-2" data-brief="{{ brief.text }}" title="{{ brief.text }}">{{ brief.short }}</button>
+      {% endfor %}
     </div>
   </form>
   <!-- Wave C: prompt-editing dialog island (preview + confirm, client-side) -->
   <div id="launch-island" class="contents" data-csrf-token="{{ csrf_token }}"></div>
 </section>
 
-<section class="max-w-7xl mx-auto px-4 pb-12 w-full">
-  <h2 class="label-meta px-1 pb-3">Runs — newest first, chains read left to right</h2>
+<section class="max-w-7xl mx-auto px-4 pt-4 pb-8 w-full">
   <div id="runs-list" class="runs-scroll" hx-get="/runs/cards" hx-trigger="load, every 5s" hx-swap="outerHTML">
     <div class="empty-runs text-[13px] text-base-content/45 px-1">loading runs…</div>
   </div>
