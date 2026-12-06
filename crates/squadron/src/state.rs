@@ -231,7 +231,7 @@ impl AppState {
     /// `model` (implementer), `validator_model`, `judge_models` (comma list).
     /// Reading the models here replaces the old hardcoded/env lookups; unset
     /// keys keep the config defaults (the lab's flash variants).
-    async fn effective_config(&self) -> PipelineConfig {
+    pub(crate) async fn effective_config(&self) -> PipelineConfig {
         let mut config = self.config.clone();
         if let Ok(all) = self.store.get_all_config().await {
             let clean = |key: &str| -> Option<String> {

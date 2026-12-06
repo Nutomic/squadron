@@ -157,9 +157,14 @@ async fn explicit_cases(state: &SharedState, brief: &str, n: usize) -> Vec<serde
     let cases = match state.machine_llm().await {
         Some(llm) => {
             let constrained = crate::web::constrained_brief(brief, Some(n));
-            orchestrator::decompose_brief(&llm, &session, &constrained, &state.config.impl_model)
-                .await
-                .cases
+            orchestrator::decompose_brief(
+                &llm,
+                &session,
+                &constrained,
+                &state.effective_config().await.impl_model,
+            )
+            .await
+            .cases
         }
         None => Vec::new(),
     };

@@ -216,7 +216,7 @@ async fn preview(
                 &llm,
                 &preview_id,
                 &constrained_brief(&brief, explicit),
-                &state.config.impl_model,
+                &state.effective_config().await.impl_model,
             )
             .await
             .cases;
