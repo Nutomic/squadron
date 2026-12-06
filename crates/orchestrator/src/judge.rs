@@ -18,16 +18,18 @@ pub enum JudgeRung {
 }
 
 impl JudgeRung {
+    /// Model-agnostic rung labels (step 3 judge consensus: the model that
+    /// served a rep travels in the per-rep verdict entry's `model` field).
     pub fn label(self) -> &'static str {
         match self {
-            Self::PrimaryWithImages => "glm-5.3-flash+images",
-            Self::TextOnly => "deepseek-v4.1-flash text-only",
+            Self::PrimaryWithImages => "primary+images",
+            Self::TextOnly => "text-only",
             Self::Deterministic => "deterministic_fallback",
         }
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct JudgeVerdict {
     pub output: JudgeOutput,
     pub cost_usd: Option<f64>,
@@ -36,7 +38,7 @@ pub struct JudgeVerdict {
 
 struct JudgeAttempt {
     rung: JudgeRung,
-    model: &'static str,
+    model: String,
     with_images: bool,
 }
 
@@ -73,6 +75,37 @@ pub async fn run_judge_ladder(
     contexts: &[LaneJudgeContext],
     deadline: Duration,
 ) -> Result<JudgeVerdict, String> {
+    run_judge_ladder_models(
+        client,
+        session,
+        brief,
+        reports,
+        extracts,
+        images,
+        contexts,
+        deadline,
+        llm_gateway::JUDGE_MODEL,
+        llm_gateway::JUDGE_TEXT_FALLBACK_MODEL,
+    )
+    .await
+}
+
+/// The ladder with the rung models chosen by the caller: the judge consensus
+/// runs one rep per configured model (each rep's ladder is its own model on
+/// both rungs — the model diversity IS the rep diversity).
+#[allow(clippy::too_many_arguments)] // mirrors run_judge_ladder's shape
+pub async fn run_judge_ladder_models(
+    client: &MachineLlmClient,
+    session: &str,
+    brief: &str,
+    reports: &[LaneJudgeReport],
+    extracts: &[String],
+    images: &[Option<String>],
+    contexts: &[LaneJudgeContext],
+    deadline: Duration,
+    primary_model: &str,
+    text_model: &str,
+) -> Result<JudgeVerdict, String> {
     if reports.is_empty() {
         return Err("judge: no validator reports".to_owned());
     }
@@ -102,12 +135,12 @@ pub async fn run_judge_ladder(
         let rungs = [
             JudgeAttempt {
                 rung: JudgeRung::PrimaryWithImages,
-                model: llm_gateway::JUDGE_MODEL,
+                model: primary_model.to_owned(),
                 with_images: true,
             },
             JudgeAttempt {
                 rung: JudgeRung::TextOnly,
-                model: llm_gateway::JUDGE_TEXT_FALLBACK_MODEL,
+                model: text_model.to_owned(),
                 with_images: false,
             },
         ];
@@ -134,121 +167,136 @@ pub async fn run_judge_ladder(
     .map_err(|_| "judge: deadline exceeded".to_owned())?
 }
 
-/// Track C: one gated rep's persisted outcome — the winner lane it picked
-/// and the ladder rung that served it. Serialized into the run's
-/// judge_verdicts_json so the agreement rate can count only reps judged on
-/// the SAME rung as the operative verdict (a text-only retry does not
-/// disagree with the image-primary operative, it was a different judge).
+/// Judge consensus (step 3): one gated rep's persisted outcome — the winner
+/// lane it picked, the ladder rung that served it, and the per-rep model
+/// names (`model` = the rep's configured model, `fallback_to` = the
+/// configured `model` that re-ran the rep when the rep's own model errored).
+/// Serialized into the run's judge_verdicts_json so the dashboard-facing
+/// fields can show the consensus per rep.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct JudgeRepOutcome {
     pub winner: Option<i64>,
     pub rung: &'static str,
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_to: Option<String>,
 }
 
-/// Track C: multi-rep judge outcome. `operative` is the FIRST rep that
-/// produced a gated verdict (identical downstream behavior to the single-shot
-/// ladder); `rep_winners` records the winner lane + rung of every rep that
-/// gated (a failed rep contributes nothing — it "just doesn't count");
-/// `total_cost_usd` sums the successful reps' known spend so run cost stays
-/// truthful.
-pub struct JudgeRepsOutcome {
+/// Judge consensus outcome. `operative` is the gated verdict whose winner is
+/// the consensus (majority) winner — first such rep in model-list order;
+/// `rep_winners` records every rep that gated (a failed rep contributes
+/// nothing — it "just doesn't count"); `total_cost_usd` sums the successful
+/// reps' known spend so run cost stays truthful.
+pub struct JudgeConsensusOutcome {
     pub operative: Option<JudgeVerdict>,
     pub rep_winners: Vec<JudgeRepOutcome>,
     pub total_cost_usd: Option<f64>,
     pub last_error: Option<String>,
 }
 
-/// Track C: judge the same validated lane set `reps` times for
-/// self-consistency. Rep 1 runs the existing ladder (PrimaryWithImages →
-/// TextOnly fallback stays); reps 2..N run the PRIMARY rung only — a failed
-/// rep is not a fallback, it is simply not counted. Each rep independently
-/// passes the JSON-schema gate + injection scan inside `judge_once`, and each
-/// rep reuses the ladder's per-attempt deadline sizing (`deadline / 2`), so a
-/// rep can never exceed the existing judge deadline. The whole rep loop is
-/// additionally bounded by one overall `judge_deadline` (rep 0 may burn the
-/// full ladder budget; without the overall bound later reps could double it).
-#[allow(clippy::too_many_arguments)] // mirrors run_judge_ladder's shape
-pub async fn run_judge_reps(
+/// Judge consensus (replaces the same-model multi-rep judge, plan § Judge
+/// consensus): one rep PER configured model over the SAME validated lane
+/// set. Each rep independently runs the model ladder (PrimaryWithImages →
+/// TextOnly; the rep's model serves both rungs — the model diversity IS the
+/// rep diversity) and passes the JSON-schema gate + injection scan inside
+/// `judge_once`. Fallback (Defaults 1): when a rep's model errors (4xx /
+/// not-found, or empty output after the gateway's retry), that rep is
+/// re-run ONCE with the configured `model` and the fallback is recorded in
+/// the rep's verdict entry. The aggregate winner is the majority winner
+/// over the gated reps (ties: first rep's pick in model-list order), and the
+/// operative verdict is the first gated rep that picked it. The whole rep
+/// loop is bounded by one overall `judge_deadline` (F38 semantics: a timeout
+/// cuts the loop mid-rep, whatever gated before the cut still counts).
+#[allow(clippy::too_many_arguments)] // mirrors the ladder's shape
+pub async fn run_judge_consensus(
     client: &MachineLlmClient,
     session: &str,
+    models: &[String],
+    fallback_model: &str,
     brief: &str,
     reports: &[LaneJudgeReport],
     extracts: &[String],
     images: &[Option<String>],
     contexts: &[LaneJudgeContext],
     deadline: Duration,
-    reps: usize,
-) -> JudgeRepsOutcome {
-    let mut outcome = JudgeRepsOutcome {
+) -> JudgeConsensusOutcome {
+    let mut outcome = JudgeConsensusOutcome {
         operative: None,
         rep_winners: Vec::new(),
         total_cost_usd: None,
         last_error: None,
     };
-    if reps == 0 || reports.is_empty() {
-        if reports.is_empty() {
-            outcome.last_error = Some("judge: no validator reports".to_owned());
-        }
+    if models.is_empty() {
+        outcome.last_error = Some("judge: no judge models configured".to_owned());
         return outcome;
     }
-    let lane_indices: Vec<usize> = reports.iter().map(|r| r.lane_idx).collect();
-    let opts = GateOptions {
-        expected_variants: None,
-        max_verdict_sentences: Some(2),
-        expected_lane_indices: Some(lane_indices),
-    };
-    let prompt = prompts::judge_prompt(brief, reports, extracts, contexts);
-    let primary = JudgeAttempt {
-        rung: JudgeRung::PrimaryWithImages,
-        model: llm_gateway::JUDGE_MODEL,
-        with_images: true,
-    };
+    if reports.is_empty() {
+        outcome.last_error = Some("judge: no validator reports".to_owned());
+        return outcome;
+    }
+    // Dedupe (a repeated model is the same judge twice — no consensus value).
+    let mut deduped: Vec<String> = Vec::new();
+    for model in models {
+        let model = model.trim();
+        if !model.is_empty() && !deduped.iter().any(|m| m == model) {
+            deduped.push(model.to_owned());
+        }
+    }
+    let models = deduped;
+    let mut verdicts: Vec<JudgeVerdict> = Vec::new();
     let mut costs: Vec<f64> = Vec::new();
-    // F38: the WHOLE rep loop is bounded by one overall `judge_deadline`.
-    // Without it the loop could spend rep 0's full ladder deadline plus
-    // `deadline / 2` per later rep — up to 2× the deadline for the default
-    // 3 reps. A timeout cuts the loop mid-rep (cancellation-safe: results
-    // from already-gated reps stay recorded); whatever gated before the cut
-    // still counts, and the overall timeout surfaces through `last_error`
-    // exactly like the per-attempt ladder timeouts do.
     let timed_out = timeout(deadline, async {
-        for rep in 0..reps {
-            let result = if rep == 0 {
-                run_judge_ladder(
-                    client, session, brief, reports, extracts, images, contexts, deadline,
-                )
-                .await
-            } else {
-                let call = judge_once(client, session, &prompt, reports, images, &opts, &primary);
-                timeout_at(Instant::now() + deadline / 2, call)
-                    .await
-                    .map_err(|_| {
-                        format!(
-                            "judge: {} deadline exceeded",
-                            JudgeRung::PrimaryWithImages.label()
+        for model in &models {
+            // The rep's own ladder; the per-attempt deadline sizing
+            // (`deadline / 2`) matches the ladder's existing budgeting.
+            let rep = run_judge_ladder_models(
+                client, session, brief, reports, extracts, images, contexts, deadline, model, model,
+            )
+            .await;
+            let (verdict, fallback_to) = match rep {
+                Ok(verdict) => (Some(verdict), None),
+                Err(e) => {
+                    outcome.last_error = Some(e);
+                    // Fallback (Defaults 1): re-run the rep with the
+                    // configured `model`. A rep already ON the fallback
+                    // model gets no re-run (the same failing call twice).
+                    if model == fallback_model {
+                        (None, None)
+                    } else {
+                        match run_judge_ladder_models(
+                            client,
+                            session,
+                            brief,
+                            reports,
+                            extracts,
+                            images,
+                            contexts,
+                            deadline,
+                            fallback_model,
+                            fallback_model,
                         )
-                    })
-                    .flatten()
-                    .map(|(output, cost_usd)| JudgeVerdict {
-                        output,
-                        cost_usd,
-                        rung: JudgeRung::PrimaryWithImages,
-                    })
-            };
-            match result {
-                Ok(verdict) => {
-                    outcome.rep_winners.push(JudgeRepOutcome {
-                        winner: Some(verdict.output.winner as i64),
-                        rung: verdict.rung.label(),
-                    });
-                    if let Some(cost) = verdict.cost_usd {
-                        costs.push(cost);
-                    }
-                    if outcome.operative.is_none() {
-                        outcome.operative = Some(verdict);
+                        .await
+                        {
+                            Ok(verdict) => (Some(verdict), Some(fallback_model.to_owned())),
+                            Err(e) => {
+                                outcome.last_error = Some(e);
+                                (None, None)
+                            }
+                        }
                     }
                 }
-                Err(e) => outcome.last_error = Some(e),
+            };
+            if let Some(verdict) = verdict {
+                outcome.rep_winners.push(JudgeRepOutcome {
+                    winner: Some(verdict.output.winner as i64),
+                    rung: verdict.rung.label(),
+                    model: model.clone(),
+                    fallback_to,
+                });
+                if let Some(cost) = verdict.cost_usd {
+                    costs.push(cost);
+                }
+                verdicts.push(verdict);
             }
         }
         outcome.total_cost_usd = if costs.is_empty() {
@@ -262,7 +310,32 @@ pub async fn run_judge_reps(
     if timed_out {
         outcome.last_error = Some("judge: deadline exceeded".to_owned());
     }
+    // Majority/aggregate winner over the gated reps: most votes wins; ties
+    // break to the earliest rep (model-list order) that picked it.
+    if let Some(winner) = consensus_winner(&verdicts) {
+        outcome.operative = verdicts
+            .iter()
+            .find(|verdict| verdict.output.winner == winner)
+            .cloned();
+    }
     outcome
+}
+
+/// Majority winner over the gated verdicts (None with no verdicts): most
+/// votes wins, ties break to the earliest first pick.
+fn consensus_winner(verdicts: &[JudgeVerdict]) -> Option<usize> {
+    let mut votes: Vec<(usize, usize, usize)> = Vec::new(); // (winner, count, first index)
+    for (i, verdict) in verdicts.iter().enumerate() {
+        let winner = verdict.output.winner;
+        match votes.iter_mut().find(|(w, _, _)| *w == winner) {
+            Some((_, count, _)) => *count += 1,
+            None => votes.push((winner, 1, i)),
+        }
+    }
+    votes
+        .into_iter()
+        .max_by_key(|&(_, count, first)| (count, usize::MAX - first))
+        .map(|(winner, _, _)| winner)
 }
 
 async fn judge_once(
@@ -291,12 +364,12 @@ async fn judge_once(
                 parts.push(llm_gateway::ContentPart::image(img));
             }
         }
-        llm_gateway::ChatRequest::new(attempt.model)
+        llm_gateway::ChatRequest::new(attempt.model.as_str())
             .system(&prompt.system)
             .user_parts(parts)
             .temperature(0.2)
     } else {
-        llm_gateway::ChatRequest::new(attempt.model)
+        llm_gateway::ChatRequest::new(attempt.model.as_str())
             .system(&prompt.system)
             .user(&prompt.user)
             .temperature(0.2)
@@ -330,9 +403,16 @@ async fn judge_once(
 /// Fetch HTML from a URL and sanitize: strip <script> blocks, truncate ~20KB.
 /// Audit R3 finding: the URL is agent-controlled, so the fetch goes through
 /// the shared SSRF-safe fetcher (no unvalidated redirects, no non-public
-/// resolved IPs). Any failure degrades to an empty extract.
+/// resolved IPs). Squadron Lab (step 3): lane sites are LOOPBACK dev servers
+/// by design, so the extract fetch additionally permits loopback targets —
+/// nothing is ever served publicly and the judge must see the local site.
+/// Any failure degrades to an empty extract.
 pub async fn fetch_sanitized_extract(url: &str) -> String {
-    let html = match crate::net::fetch_public_text(url).await {
+    let policy = crate::net::FetchPolicy {
+        max_hops: crate::net::MAX_HOPS,
+        allow_loopback: true,
+    };
+    let html = match crate::net::fetch_text(url, policy).await {
         Ok(html) => html,
         Err(_) => return String::new(),
     };

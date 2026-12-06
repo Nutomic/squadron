@@ -1,10 +1,12 @@
 #![allow(clippy::unwrap_used, clippy::panic)] // test code: panics on failure are the assertion mechanism
 
-//! Track C multi-rep judge regressions: the primary rung judges the same
-//! validated lane set `judge_reps` times, every rep independently passes the
-//! gate + injection scan, the first gated rep is the operative verdict, and
-//! each gated rep's winner lane is persisted so the run page can show the
-//! agreement rate.
+//! Judge consensus regressions (replaces the same-model multi-rep judge):
+//! one rep PER configured model over the same validated lane set, each rep
+//! independently gates through the schema gate + injection scan, the
+//! MAJORITY winner over the gated reps is the run's winner, a rep whose
+//! model errors is re-run with the configured `model` and the fallback is
+//! recorded in the rep's verdict entry, and the whole loop stays bounded by
+//! ONE overall judge deadline.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,7 +15,7 @@ use axum::extract::{Json as AxumJson, State};
 use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Json, Router};
-use llm_gateway::{MachineLlmClient, JUDGE_MODEL};
+use llm_gateway::MachineLlmClient;
 use orchestrator::{HarnessMode, PipelineCtx, RunRequest};
 use serde_json::{json, Value};
 use store::Store;
@@ -26,12 +28,18 @@ use common::wait_secs;
 enum Failure {
     /// Every judge call answers with a clean schema-valid verdict.
     Clean,
-    /// The primary judge rung answers 400 for every call except the very
-    /// first — rep 1 gates, later reps must not count.
-    PrimaryAfterFirst,
-    /// The first judge call answers 400 immediately (rep 0 fails fast); every
-    /// later call never answers — used to prove the whole rep loop is bounded
-    /// by one overall judge deadline.
+    /// The configured judge models answer with a per-model winner (see the
+    /// stub state below); everything else gates clean.
+    PerModelWinners,
+    /// The FIRST configured judge model answers 400 for every call; the
+    /// fallback (configured `model`) gates clean. Proves the fallback path.
+    FirstModelAlways400,
+    /// Every judge call answers 400 immediately. Proves the deterministic
+    /// fallback and the empty verdicts JSON.
+    All400,
+    /// The first judge call answers 400 immediately; every later call never
+    /// answers — the whole consensus loop must be cut by the overall judge
+    /// deadline.
     FirstFastThenHang,
 }
 
@@ -49,14 +57,14 @@ fn cases_json() -> String {
     .to_string()
 }
 
-fn judge_json_for(body: &Value) -> Value {
+fn judge_json_for(body: &Value, winner: usize) -> Value {
     let lane_count = body.to_string().matches("lane_idx").count().max(1);
     let ranking: Vec<usize> = (0..lane_count).collect();
     json!({
         "ranking": ranking,
-        "winner": 0,
-        "verdict_card": "Case 0 wins. Well built.",
-        "reasons": ["stub judge picked the first lane"],
+        "winner": winner,
+        "verdict_card": format!("Lane {winner} wins. Well built."),
+        "reasons": ["stub judge picked its lane"],
         "case_fulfillment": {"state": "unverifiable", "evidence": "stub judge has no real evidence"}
     })
 }
@@ -88,15 +96,14 @@ fn router(state: Arc<StubState>, failure: Failure) -> Router {
                     *n
                 };
                 let reject = match failure {
-                    Failure::Clean => false,
-                    Failure::PrimaryAfterFirst => {
-                        model == JUDGE_MODEL && judge_call_n > 1
-                    }
+                    Failure::Clean | Failure::PerModelWinners => false,
+                    Failure::FirstModelAlways400 => model == "m-a",
+                    Failure::All400 => true,
                     Failure::FirstFastThenHang => judge_call_n == 1,
                 };
                 if matches!(failure, Failure::FirstFastThenHang) && !reject {
                     // Never answer: the per-attempt timeout (and the overall
-                    // rep-loop deadline under test) must cut it off.
+                    // consensus deadline under test) must cut it off.
                     tokio::time::sleep(Duration::from_secs(60)).await;
                 }
                 if reject {
@@ -108,10 +115,21 @@ fn router(state: Arc<StubState>, failure: Failure) -> Router {
                         })),
                     );
                 }
+                let winner = match failure {
+                    // m-a votes lane 0; m-b and m-c vote lane 1.
+                    Failure::PerModelWinners => {
+                        if model == "m-a" {
+                            0
+                        } else {
+                            1
+                        }
+                    }
+                    _ => 0,
+                };
                 (
                     StatusCode::OK,
                     Json(json!({
-                        "choices": [{"index": 0, "message": {"role": "assistant", "content": judge_json_for(&body).to_string()}, "finish_reason": "stop"}],
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": judge_json_for(&body, winner).to_string()}, "finish_reason": "stop"}],
                         "usage": {"opencode": {"allowance": {"usd": 0.02}}}
                     })),
                 )
@@ -172,12 +190,16 @@ fn canned_val() -> String {
     .to_string()
 }
 
-async fn test_ctx(dir: &std::path::Path, endpoint: &str, judge_reps: usize) -> Arc<PipelineCtx> {
+async fn test_ctx(
+    dir: &std::path::Path,
+    endpoint: &str,
+    judge_models: Vec<&str>,
+) -> Arc<PipelineCtx> {
     let ctx = common::test_ctx(dir, 2, 0, wait_secs(), wait_secs()).await;
     Arc::new(PipelineCtx {
         machine_llm: Some(Arc::new(MachineLlmClient::new("test-key", endpoint))),
         config: orchestrator::PipelineConfig {
-            judge_reps,
+            judge_models: judge_models.into_iter().map(str::to_owned).collect(),
             ..ctx.config.clone()
         },
         ..(*ctx).clone()
@@ -255,20 +277,236 @@ async fn assert_rung(store: &Store, run: &store::Run, label: &str) {
     }
 }
 
-/// Every rep of a clean judge is recorded: N winner entries in the run's
-/// verdicts JSON and a full agreement rate on the operative winner.
+/// Every configured model gets exactly one rep; each gated rep's verdict
+/// entry carries its model name; the MAJORITY winner is the run's winner and
+/// the operative verdict is the first rep that picked it.
 #[tokio::test(flavor = "multi_thread")]
-async fn all_clean_reps_are_recorded_with_full_agreement() {
+async fn majority_winner_wins_and_each_rep_carries_its_model() {
     let dir = tempfile::tempdir().unwrap();
-    let (endpoint, stub) = spawn_stub(Failure::Clean).await;
-    let ctx = test_ctx(dir.path(), &endpoint, 3).await;
+    let (endpoint, stub) = spawn_stub(Failure::PerModelWinners).await;
+    let ctx = test_ctx(dir.path(), &endpoint, vec!["m-a", "m-b", "m-c"]).await;
+    let store = ctx.store.clone();
+    let run = start(ctx).await;
+    let final_run = wait_run(&store, &run.id).await;
+
+    assert_eq!(final_run.status, "judged");
+    assert_eq!(
+        final_run.winner_lane,
+        Some(1),
+        "m-b and m-c vote lane 1: the majority winner is lane 1"
+    );
+    // One judge call per rep (all images rung, single attempt each).
+    let calls = judge_calls(&stub);
+    assert_eq!(calls.len(), 3, "one rep per configured model: {calls:?}");
+    assert_eq!(
+        calls
+            .iter()
+            .map(|b| b["model"].as_str().unwrap_or_default().to_owned())
+            .collect::<Vec<_>>(),
+        vec!["m-a", "m-b", "m-c"],
+        "reps run in model-list order"
+    );
+    let verdicts = store
+        .get_run_judge_verdicts(&run.id)
+        .await
+        .unwrap()
+        .unwrap_or_default();
+    assert_eq!(
+        serde_json::from_str::<Value>(&verdicts).unwrap(),
+        json!([
+            {"winner": 0, "rung": "primary+images", "model": "m-a"},
+            {"winner": 1, "rung": "primary+images", "model": "m-b"},
+            {"winner": 1, "rung": "primary+images", "model": "m-c"}
+        ]),
+        "per-rep model names travel in runs.judge_verdicts_json: {verdicts}"
+    );
+    assert_eq!(
+        store::judge_agreement_label(&verdicts, Some(1)),
+        "2/3",
+        "2 of 3 reps agree with the majority winner"
+    );
+    assert_eq!(
+        final_run.judge_verdict.as_deref(),
+        Some("Lane 1 wins. Well built."),
+        "the operative verdict is the first rep that picked the majority winner"
+    );
+    assert_rung(&store, &final_run, "primary+images").await;
+}
+
+/// A rep whose model errors is re-run with the configured `model` and the
+/// fallback is recorded in the rep's verdict entry.
+#[tokio::test(flavor = "multi_thread")]
+async fn rep_model_error_falls_back_to_the_configured_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let (endpoint, stub) = spawn_stub(Failure::FirstModelAlways400).await;
+    let ctx = test_ctx(dir.path(), &endpoint, vec!["m-a"]).await;
     let store = ctx.store.clone();
     let run = start(ctx).await;
     let final_run = wait_run(&store, &run.id).await;
 
     assert_eq!(final_run.status, "judged");
     assert_eq!(final_run.winner_lane, Some(0));
-    assert_eq!(judge_calls(&stub).len(), 3, "one primary call per rep");
+    let calls = judge_calls(&stub);
+    assert_eq!(
+        calls.len(),
+        3,
+        "rep m-a burns both ladder rungs (400s); the fallback rep gates on its image rung: {calls:?}"
+    );
+    assert_eq!(calls[0]["model"], json!("m-a"));
+    assert_eq!(calls[1]["model"], json!("m-a"));
+    assert_eq!(
+        calls[2]["model"],
+        json!(llm_gateway::IMPLEMENTER_MODEL),
+        "the fallback re-run uses the configured `model`"
+    );
+    let verdicts = store
+        .get_run_judge_verdicts(&run.id)
+        .await
+        .unwrap()
+        .unwrap_or_default();
+    assert_eq!(
+        serde_json::from_str::<Value>(&verdicts).unwrap(),
+        json!([
+            {
+                "winner": 0,
+                "rung": "primary+images",
+                "model": "m-a",
+                "fallback_to": llm_gateway::IMPLEMENTER_MODEL
+            }
+        ]),
+        "the fallback is recorded in the rep's verdict entry: {verdicts}"
+    );
+}
+
+/// A rep already ON the fallback model gets no pointless re-run: two 400ing
+/// rungs and the rep simply does not count.
+#[tokio::test(flavor = "multi_thread")]
+async fn rep_on_the_fallback_model_is_not_rerun() {
+    let dir = tempfile::tempdir().unwrap();
+    let (endpoint, stub) = spawn_stub(Failure::All400).await;
+    // Every rung 400s for the rep, and the rep IS the fallback model: no
+    // pointless re-run, the rep simply does not count.
+    let ctx = test_ctx(dir.path(), &endpoint, vec![llm_gateway::IMPLEMENTER_MODEL]).await;
+    let store = ctx.store.clone();
+    let run = start(ctx).await;
+    let final_run = wait_run(&store, &run.id).await;
+
+    let calls = judge_calls(&stub);
+    assert_eq!(
+        calls.len(),
+        2,
+        "no fallback re-run for a rep already on the fallback model: {calls:?}"
+    );
+    assert_eq!(
+        final_run.status, "judged",
+        "no gated rep -> deterministic fallback verdict"
+    );
+    assert_rung(&store, &final_run, "deterministic_fallback").await;
+    let verdicts = store
+        .get_run_judge_verdicts(&final_run.id)
+        .await
+        .unwrap()
+        .unwrap_or_default();
+    assert_eq!(verdicts, "[]", "no rep gated -> no verdict entries");
+}
+
+/// F38: the whole consensus loop is bounded by ONE overall judge deadline.
+/// Rep 0's first call answers 400 fast; every later call never answers. The
+/// per-attempt ladder timeout and the overall deadline cut the loop — the
+/// run still terminalizes with the deterministic verdict.
+#[tokio::test(flavor = "multi_thread")]
+async fn overall_deadline_bounds_the_consensus_loop() {
+    let dir = tempfile::tempdir().unwrap();
+    let (endpoint, _stub) = spawn_stub(Failure::FirstFastThenHang).await;
+    let mut ctx = test_ctx(
+        dir.path(),
+        &endpoint,
+        vec!["m-a", "m-b", llm_gateway::IMPLEMENTER_MODEL],
+    )
+    .await;
+    Arc::get_mut(&mut ctx).unwrap().config.judge_deadline = Duration::from_secs(3);
+    let store = ctx.store.clone();
+    let started = std::time::Instant::now();
+    let run = start(ctx).await;
+    let final_run = wait_run(&store, &run.id).await;
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "the consensus loop must fit in ONE judge deadline (+ settle margin), took {elapsed:?}"
+    );
+    assert_eq!(final_run.status, "judged");
+    assert_rung(&store, &final_run, "deterministic_fallback").await;
+    assert_eq!(
+        final_run.judge_verdict.as_deref(),
+        Some("Winner selected by fallback. Criteria met."),
+        "overall timeout degrades exactly like the judge-timeout path"
+    );
+    let verdicts = store
+        .get_run_judge_verdicts(&final_run.id)
+        .await
+        .unwrap()
+        .unwrap_or_default();
+    assert_eq!(verdicts, "[]", "no rep gated -> no verdict entries");
+}
+
+/// Every judge call 400ing still terminalizes the run with the
+/// deterministic verdict and an empty verdicts JSON (no judge error may
+/// escape to the run-level failure handler).
+#[tokio::test(flavor = "multi_thread")]
+async fn all_reps_400_yields_deterministic_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let (endpoint, stub) = spawn_stub(Failure::All400).await;
+    let ctx = test_ctx(dir.path(), &endpoint, vec!["m-a", "m-b"]).await;
+    let store = ctx.store.clone();
+    let run = start(ctx).await;
+    let final_run = wait_run(&store, &run.id).await;
+
+    assert_eq!(final_run.status, "judged");
+    assert_eq!(
+        final_run.judge_verdict.as_deref(),
+        Some("Winner selected by fallback. Criteria met.")
+    );
+    assert_eq!(
+        judge_calls(&stub).len(),
+        8,
+        "each rep burns both rungs, each non-fallback-model rep adds a fallback ladder: {calls}",
+        calls = judge_calls(&stub).len()
+    );
+    assert_rung(&store, &final_run, "deterministic_fallback").await;
+    let verdicts = store
+        .get_run_judge_verdicts(&final_run.id)
+        .await
+        .unwrap()
+        .unwrap_or_default();
+    assert_eq!(verdicts, "[]");
+}
+
+/// An empty configured judge_models falls back to the default consensus
+/// models (two known flash variants here: the validator and implementer
+/// defaults), each rep carrying its model name.
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_judge_models_uses_the_default_consensus_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let (endpoint, stub) = spawn_stub(Failure::Clean).await;
+    let ctx = test_ctx(dir.path(), &endpoint, vec![]).await;
+    let store = ctx.store.clone();
+    let run = start(ctx).await;
+    let final_run = wait_run(&store, &run.id).await;
+
+    assert_eq!(final_run.status, "judged");
+    let calls = judge_calls(&stub);
+    assert_eq!(
+        calls
+            .iter()
+            .map(|b| b["model"].as_str().unwrap_or_default().to_owned())
+            .collect::<Vec<_>>(),
+        vec![
+            llm_gateway::VALIDATOR_MODEL.to_owned(),
+            llm_gateway::IMPLEMENTER_MODEL.to_owned()
+        ],
+        "the default consensus list runs one rep per default model"
+    );
     let verdicts = store
         .get_run_judge_verdicts(&run.id)
         .await
@@ -279,139 +517,17 @@ async fn all_clean_reps_are_recorded_with_full_agreement() {
         vec![
             store::JudgeRepRecord {
                 winner: Some(0),
-                rung: Some("glm-5.3-flash+images".to_owned())
-            };
-            3
+                rung: Some("primary+images".to_owned())
+            },
+            store::JudgeRepRecord {
+                winner: Some(0),
+                rung: Some("primary+images".to_owned())
+            },
         ]
     );
     assert_eq!(
         store::judge_agreement_label(&verdicts, Some(0)),
-        "3/3",
-        "all reps agree with the operative winner"
-    );
-    assert_eq!(
-        store::judge_agreement_parts(&verdicts, Some(0)),
-        ("3/3".to_owned(), Some("glm-5.3-flash+images".to_owned())),
-        "the gallery line carries the operative rung"
-    );
-    assert_rung(&store, &final_run, "glm-5.3-flash+images").await;
-}
-
-/// One gated rep is enough: later reps that fail gating just don't count —
-/// the run keeps rep 1's operative verdict and records exactly one entry.
-#[tokio::test(flavor = "multi_thread")]
-async fn one_gated_rep_suffices_and_failed_reps_do_not_count() {
-    let dir = tempfile::tempdir().unwrap();
-    let (endpoint, stub) = spawn_stub(Failure::PrimaryAfterFirst).await;
-    let ctx = test_ctx(dir.path(), &endpoint, 3).await;
-    let store = ctx.store.clone();
-    let run = start(ctx).await;
-    let final_run = wait_run(&store, &run.id).await;
-
-    assert_eq!(final_run.status, "judged");
-    assert_eq!(final_run.winner_lane, Some(0));
-    let calls = judge_calls(&stub);
-    assert_eq!(
-        calls.len(),
-        3,
-        "rep 1 gates on call 1; reps 2 and 3 each fail their primary call: {calls:?}"
-    );
-    assert_eq!(calls[0]["model"], json!(JUDGE_MODEL));
-    assert_eq!(calls[1]["model"], json!(JUDGE_MODEL));
-    assert_eq!(calls[2]["model"], json!(JUDGE_MODEL));
-    let verdicts = store
-        .get_run_judge_verdicts(&run.id)
-        .await
-        .unwrap()
-        .unwrap_or_default();
-    assert_eq!(
-        store::parse_judge_verdicts(&verdicts),
-        vec![store::JudgeRepRecord {
-            winner: Some(0),
-            rung: Some("glm-5.3-flash+images".to_owned())
-        }],
-        "only the gated rep is recorded, with its rung"
-    );
-    assert_eq!(
-        store::judge_agreement_label(&verdicts, Some(0)),
-        "1/1",
-        "single valid rep is trivially in full agreement"
-    );
-    assert_rung(&store, &final_run, "glm-5.3-flash+images").await;
-    assert_eq!(
-        final_run.judge_verdict.as_deref(),
-        Some("Case 0 wins. Well built."),
-        "rep 1's verdict is the operative one"
-    );
-}
-
-/// F38: the whole rep loop is bounded by ONE overall judge deadline. Rep 0
-/// fails fast; reps 1.. hang forever. Without the overall bound the loop
-/// would spend rep 0's ladder budget plus `deadline / 2` per hanging rep;
-/// with it, no rep beyond the first hanging one is ever attempted and the
-/// wall time stays within a single deadline (plus settle margin).
-#[tokio::test(flavor = "multi_thread")]
-async fn overall_deadline_bounds_the_rep_loop() {
-    let dir = tempfile::tempdir().unwrap();
-    let (endpoint, stub) = spawn_stub(Failure::FirstFastThenHang).await;
-    let mut ctx = test_ctx(dir.path(), &endpoint, 3).await;
-    Arc::get_mut(&mut ctx).unwrap().config.judge_deadline = Duration::from_secs(3);
-    let store = ctx.store.clone();
-    let started = std::time::Instant::now();
-    let run = start(ctx).await;
-    let final_run = wait_run(&store, &run.id).await;
-    let elapsed = started.elapsed();
-
-    // Rep 0's primary rung answered 400 and its text rung hung until the
-    // per-rung timeout; rep 1 hung; the overall deadline cut the loop —
-    // rep 2 was never attempted (3 calls, not 4).
-    let calls = judge_calls(&stub);
-    assert_eq!(
-        calls.len(),
-        3,
-        "rep 0 burned both rungs, rep 1 hung, rep 2 never started: {calls:?}"
-    );
-    assert!(
-        elapsed < Duration::from_secs(4),
-        "rep loop must fit in ONE judge deadline (+ settle margin), took {elapsed:?}"
-    );
-    assert_eq!(final_run.status, "judged");
-    assert_rung(&store, &final_run, "deterministic_fallback").await;
-    assert_eq!(
-        final_run.judge_verdict.as_deref(),
-        Some("Winner selected by fallback. Criteria met."),
-        "overall timeout degrades exactly like the judge-timeout path"
-    );
-    let verdicts = store
-        .get_run_judge_verdicts(&run.id)
-        .await
-        .unwrap()
-        .unwrap_or_default();
-    assert_eq!(verdicts, "[]", "no rep gated -> no verdict entries");
-}
-
-/// `judge_reps = 1` restores the single-shot ladder behavior exactly.
-#[tokio::test(flavor = "multi_thread")]
-async fn judge_reps_one_is_the_single_shot_behavior() {
-    let dir = tempfile::tempdir().unwrap();
-    let (endpoint, stub) = spawn_stub(Failure::Clean).await;
-    let ctx = test_ctx(dir.path(), &endpoint, 1).await;
-    let store = ctx.store.clone();
-    let run = start(ctx).await;
-    let final_run = wait_run(&store, &run.id).await;
-
-    assert_eq!(final_run.status, "judged");
-    assert_eq!(judge_calls(&stub).len(), 1, "exactly one judge call");
-    let verdicts = store
-        .get_run_judge_verdicts(&run.id)
-        .await
-        .unwrap()
-        .unwrap_or_default();
-    assert_eq!(
-        store::parse_judge_verdicts(&verdicts),
-        vec![store::JudgeRepRecord {
-            winner: Some(0),
-            rung: Some("glm-5.3-flash+images".to_owned())
-        }]
+        "2/2",
+        "both default reps agree with the majority winner"
     );
 }

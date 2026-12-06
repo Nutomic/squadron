@@ -1823,34 +1823,43 @@ async fn run_judge_phase(
         }
     }
     // F29/F35b: judge failures are lane-level degradations, never run-level
-    // ones. Exhaust the flash+images → deepseek text-only ladder, then fall
-    // back to a deterministic winner so the run still finishes with F27 status.
-    // Track C: the judge runs `judge_reps` independent times over the SAME
-    // validated lane set; the first rep whose verdict gates is the operative
-    // one (identical downstream behavior), and every gated rep's winner lane
-    // is persisted so the run page can show the agreement rate.
+    // ones. Each consensus rep exhausts its model ladder
+    // (PrimaryWithImages → TextOnly), then falls back to the configured
+    // `model`; with no gated rep at all the run falls back to a deterministic
+    // winner so it still finishes with F27 status.
+    // Judge consensus (plan § Judge consensus): one rep PER configured model
+    // over the SAME validated lane set; the majority winner over the gated
+    // reps is the run's winner, and every gated rep's verdict (winner, rung,
+    // model names) is persisted in the run's judge_verdicts_json so the
+    // dashboard can show the consensus per rep.
     let (verdict, judge_cost, rung, verdicts_json) = if let Some(llm) = &ctx.machine_llm {
         let images = collect_lane_screenshot_images(&ctx.config.data_dir, run_id, validated).await;
-        let outcome = judge::run_judge_reps(
+        let models = if ctx.config.judge_models.is_empty() {
+            crate::config::default_judge_models()
+        } else {
+            ctx.config.judge_models.clone()
+        };
+        let outcome = judge::run_judge_consensus(
             llm,
             &llm_gateway::machine_session_id(run_id),
+            &models,
+            &ctx.config.impl_model,
             &brief,
             &reports,
             &extracts,
             &images,
             &contexts,
             ctx.config.judge_deadline,
-            ctx.config.judge_reps,
         )
         .await;
         match outcome.operative {
             Some(result) => {
-                if outcome.rep_winners.len() < ctx.config.judge_reps {
+                if outcome.rep_winners.len() < models.len() {
                     tracing::warn!(
                         run_id,
                         gated_reps = outcome.rep_winners.len(),
-                        reps = ctx.config.judge_reps,
-                        "some judge reps failed gating; first gated rep is operative"
+                        reps = models.len(),
+                        "some judge reps failed gating; majority of gated reps is operative"
                     );
                 }
                 let json =

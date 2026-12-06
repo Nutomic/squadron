@@ -28,21 +28,27 @@ pub struct PipelineConfig {
     /// Test/fixture mode: offline smoke runs (no network probes, placeholder
     /// screenshots, the test-only local command executor available).
     pub test_mode: bool,
-    /// Track C: judge self-consistency — how many times the PRIMARY judge
-    /// rung independently judges the same validated lane set. Rep 1 keeps
-    /// the full ladder (TextOnly fallback); the first rep whose verdict
-    /// passes the gate + injection scan is the operative verdict. Every rep
-    /// that gates counts toward the persisted agreement rate.
-    pub judge_reps: usize,
     /// Implementer model (config key `model`, from the SQLite settings).
     pub impl_model: String,
     /// Validator model (config key `validator_model`) — a DIFFERENT model
     /// than the implementer: same-model self-review is a rubber stamp.
     pub validator_model: String,
-    /// Optional mixed judge reps (config key `judge_models`, comma list).
-    /// Saved by the settings panel now; consumed by the judge-consensus
-    /// rewiring in a later step. Empty = the configured judge model only.
+    /// Judge consensus models (config key `judge_models`, comma list): one
+    /// rep per model, majority winner over the gated reps. Empty falls back
+    /// to `default_judge_models()`.
     pub judge_models: Vec<String>,
+}
+
+/// Judge consensus defaults (plan § Judge consensus: `deepseek,glm,qwen`
+/// flash variants). The qwen flash-variant id is not pinned at this endpoint
+/// yet — the two known flash variants ship as the default; a rep whose model
+/// is unavailable falls back to the configured `model` (recorded in the
+/// verdict JSON), so adding more models in settings is safe.
+pub fn default_judge_models() -> Vec<String> {
+    vec![
+        llm_gateway::VALIDATOR_MODEL.to_owned(),
+        llm_gateway::IMPLEMENTER_MODEL.to_owned(),
+    ]
 }
 
 /// Wave D: global default for concurrent lanes. Env-overridable.
@@ -72,9 +78,6 @@ impl PipelineConfig {
         if self.max_running_slots == 0 || self.max_running_slots > 10 {
             return Err("max_running_slots must be in 1..=10".to_owned());
         }
-        if self.judge_reps == 0 || self.judge_reps > 10 {
-            return Err("judge_reps must be in range 1..=10".to_owned());
-        }
         Ok(())
     }
 }
@@ -92,7 +95,6 @@ impl Default for PipelineConfig {
             self_heal_attempts: 1,
             data_dir: std::path::PathBuf::from("/data"),
             test_mode: false,
-            judge_reps: 3,
             // Defaults until the settings panel writes the SQLite config:
             // the lab plan's model defaults (flash variants).
             impl_model: llm_gateway::IMPLEMENTER_MODEL.to_owned(),
