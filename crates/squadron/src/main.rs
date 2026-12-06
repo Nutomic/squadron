@@ -59,11 +59,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Local-first server: binds 127.0.0.1:5555 by default (PORT env
     // overrides the port; nothing is ever served publicly).
+    // SQUADRON_BIND exists ONLY for the acceptance/e2e harness: it lets the
+    // lab serve on a box's non-loopback interface (e.g. a test sprite's
+    // public URL). Never set it for normal local use.
     let port: u16 = std::env::var("PORT")
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(5555);
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let host: std::net::IpAddr = std::env::var("SQUADRON_BIND")
+        .ok()
+        .and_then(|h| h.parse().ok())
+        .unwrap_or(std::net::IpAddr::from(std::net::Ipv4Addr::LOCALHOST));
+    let addr = SocketAddr::from((host, port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("squadron lab listening on {addr}");
     // ConnectInfo is needed by the F3 per-IP run-creation rate limit.
