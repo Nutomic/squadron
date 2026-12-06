@@ -98,7 +98,8 @@ impl CaptureRequest {
 }
 
 /// Find the chromium binary: explicit override first, then the
-/// `SQUADRON_CHROMIUM` env var, then the common system paths.
+/// `SQUADRON_CHROMIUM` env var, then the common system paths, then the
+/// user-space playwright cache (sprites/dev boxes without root installs).
 pub fn locate(override_binary: Option<&Path>) -> Result<PathBuf, CaptureError> {
     if let Some(explicit) = override_binary {
         return Ok(explicit.to_path_buf());
@@ -111,8 +112,36 @@ pub fn locate(override_binary: Option<&Path>) -> Result<PathBuf, CaptureError> {
     COMMON_CHROMIUM_PATHS
         .into_iter()
         .map(PathBuf::from)
+        .chain(playwright_chromium_binaries())
         .find(|path| path.is_file())
         .ok_or(CaptureError::BinaryNotFound)
+}
+
+/// Glob the user-space playwright browser cache (newest version first) —
+/// installed via `npx playwright install chromium`, common where root is not
+/// available (sprites).
+fn playwright_chromium_binaries() -> impl Iterator<Item = PathBuf> {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return Vec::new().into_iter();
+    };
+    let cache = home.join(".cache/ms-playwright");
+    let Ok(entries) = std::fs::read_dir(&cache) else {
+        return Vec::new().into_iter();
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("chromium-"))
+        })
+        .collect();
+    dirs.sort();
+    dirs.reverse();
+    dirs.into_iter()
+        .map(|dir| dir.join("chrome-linux64/chrome"))
+        .collect::<Vec<_>>()
+        .into_iter()
 }
 
 /// Run one screenshot capture and validate the produced file.
@@ -130,6 +159,10 @@ fn run_chromium(binary: &Path, request: &CaptureRequest) -> Result<(), CaptureEr
     command
         .arg("--headless=new")
         .arg("--disable-gpu")
+        // User-space chromium (playwright cache) has no SUID sandbox; the
+        // browser only renders loopback URLs in this PoC, so the sandbox is
+        // off everywhere.
+        .arg("--no-sandbox")
         .arg("--hide-scrollbars")
         .arg(&screenshot_arg)
         .arg(&window_arg)
