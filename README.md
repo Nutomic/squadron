@@ -1,12 +1,6 @@
 # Squadron
 
-Squadron is a **local harness**, not a website: a multi-agent web-builder
-that runs entirely on your machine. Point it at an OpenAI-compatible
-inference endpoint and a web project folder, submit one goal prompt, and N
-agent lanes each build their own copy of the project in parallel; validators
-review every lane with real localhost screenshots, a judge crowns a winner
-via mixed-model consensus, and follow-up runs **chain from a previous run's
-lane** so a goal evolves across generations. Nothing leaves your machine.
+Squadron is an experimental local harness: a multi-agent web-builder that runs entirely on your machine. Point it at an OpenAI-compatible inference endpoint and a web project folder, submit one goal prompt, and N agent lanes build it with slight variations; validators review every lane with real localhost screenshots, a judge crowns a winner via mixed-model consensus, and follow-up runs chain from a previous run's lane so a goal evolves across generations.
 
 <p align="center">
   <img src="docs/screenshots/squadron-1.png" width="49%" alt="Runs board with the command bar">
