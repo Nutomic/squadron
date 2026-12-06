@@ -51,6 +51,8 @@ pub fn router(state: SharedState) -> Router {
         // Decision 9: the runs card grid (newest → oldest, chain children to
         // the RIGHT of their parent). The home page polls this fragment every
         // 5s (htmx polling only, decision 11 — no SSE).
+        // Track D: cross-run quality leaderboard, grouped by agent count.
+        .route("/leaderboard", get(leaderboard_page))
         .route("/runs/cards", get(runs_cards))
         .route("/api/preview", post(preview))
         .route("/runs", post(confirm))
@@ -611,6 +613,67 @@ fn run_status_chip(status: &str) -> &'static str {
 }
 
 /// The polled card-grid fragment (5s htmx poll on the home page).
+/// Track D: quality-per-run leaderboard, one row per agent count
+/// (`runs.n_lanes`). Render-form strings are built here so the template stays
+/// dumb; the numeric work happens in `store::leaderboard`.
+#[derive(Template)]
+#[template(path = "leaderboard.html")]
+pub struct LeaderboardTemplate {
+    pub rows: Vec<LeaderboardRow>,
+}
+
+pub struct LeaderboardRow {
+    pub n_lanes: String,
+    pub runs: String,
+    pub mean_cost: String,
+    pub mean_quality: String,
+    pub win_rate_spread: String,
+    pub mean_agreement: String,
+    pub self_heals: String,
+}
+
+async fn leaderboard_page(State(state): State<SharedState>) -> Response {
+    fragment_response(&state, "leaderboard", leaderboard_body(&state.store).await)
+}
+
+async fn leaderboard_body(store: &Store) -> String {
+    let rows = load_leaderboard(store).await;
+    let tpl = LeaderboardTemplate { rows };
+    tpl.render().unwrap_or_default()
+}
+
+/// Track D: render-form leaderboard rows (empty on any store error — the
+/// page renders its empty state instead of failing).
+async fn load_leaderboard(store: &Store) -> Vec<LeaderboardRow> {
+    match store.leaderboard().await {
+        Ok(groups) => groups
+            .into_iter()
+            .map(|g| LeaderboardRow {
+                n_lanes: g.n_lanes.to_string(),
+                runs: g.runs.to_string(),
+                mean_cost: match g.mean_cost {
+                    Some(c) => format!("${c:.2}"),
+                    None => "-".to_owned(),
+                },
+                mean_quality: match g.mean_quality {
+                    Some(q) => format!("{q:.0}"),
+                    None => "-".to_owned(),
+                },
+                win_rate_spread: match g.win_rate_spread {
+                    Some(spread) => format!("{:.0}%", spread * 100.0),
+                    None => "-".to_owned(),
+                },
+                mean_agreement: match g.mean_agreement {
+                    Some(rate) => format!("{:.0}%", rate * 100.0),
+                    None => "-".to_owned(),
+                },
+                self_heals: g.self_heals.to_string(),
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
 async fn runs_cards(State(state): State<SharedState>) -> Response {
     let tpl = RunsCardsTemplate {
         groups: load_chain_groups(&state.store).await,
