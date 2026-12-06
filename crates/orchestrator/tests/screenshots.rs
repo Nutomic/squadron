@@ -205,6 +205,14 @@ async fn requeue_re_renders_a_failed_lane() {
 /// — a gallery view and a lane view racing on the same lane share the queue.
 #[tokio::test(flavor = "multi_thread")]
 async fn requeue_never_double_enqueues_an_in_flight_job() {
+    // Deterministic fast-fail render: with chromium auto-detection a CI box
+    // HAS a browser, so a real render (launch + navigate) can outlive the
+    // settle loop. Point CHROMIUM_BIN at a nonexistent binary — the test
+    // asserts the settle/attempt bookkeeping, not the render itself.
+    let key = "CHROMIUM_BIN";
+    let prev = std::env::var(key).ok();
+    std::env::set_var(key, "/nonexistent/chromium-for-requeue-test");
+
     let store = Store::connect_in_memory().await.unwrap();
     store.migrate().await.unwrap();
     store.create_run("brief", 3, 0).await.unwrap();
@@ -261,10 +269,11 @@ async fn requeue_never_double_enqueues_an_in_flight_job() {
         "no second job may run the capture gate"
     );
 
-    // Release the gate: the render then fails for lack of a real Chromium and
-    // the job settles, leaving exactly one attempt in the evidence.
+    // Release the gate: the render then settles (with a bogus or real
+    // chromium — env races with other tests in this binary are tolerated),
+    // leaving exactly one attempt in the evidence.
     gate.send(true).unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         let lane = store.get_lane(&run.id, 0).await.unwrap().unwrap();
         if lane.screenshot_state.as_deref() == Some("failed") {
@@ -281,6 +290,10 @@ async fn requeue_never_double_enqueues_an_in_flight_job() {
         1,
         "exactly one capture-gate attempt total"
     );
+    match prev {
+        Some(v) => std::env::set_var(key, v),
+        None => std::env::remove_var(key),
+    }
 }
 
 /// F14 regression: in real (non-test) mode the destination directory is
