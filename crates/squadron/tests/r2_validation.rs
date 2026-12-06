@@ -65,20 +65,23 @@ async fn post_json(app: &axum::Router, json: &str) -> axum::http::Response<Body>
     app.clone().oneshot(req).await.unwrap()
 }
 
-/// R2-3#5: out-of-range n_lanes (valid range is 2..=10; 2 is the validation
-/// mini-swarm size) is a 400 with a JSON error body, never a 500.
+/// R2-3#5 / decision 9: out-of-range lane counts are a 400 with a JSON error
+/// body, never a 500. The explicit range is 1..=8 (one worker per parallel
+/// agent, the decomposition hard cap).
 #[tokio::test]
 async fn api_rejects_out_of_range_n_lanes_with_400() {
     let app = app().await;
-    for n in [0usize, 1, 11] {
+    for n in [0usize, 9, 11] {
         let res = post_json(&app, &format!(r#"{{"brief":"x site","n_lanes":{n}}}"#)).await;
         assert_eq!(res.status(), StatusCode::BAD_REQUEST, "n_lanes={n}");
         let value: serde_json::Value = serde_json::from_str(&body_string(res.into_body()).await)
             .expect("error body must be JSON");
-        assert!(value["error"].as_str().unwrap().contains("n_lanes"));
+        assert!(value["error"].as_str().unwrap().contains("lane_count"));
     }
-    // in-range value still works
+    // in-range values still work — including a single explicit lane
     let res = post_json(&app, r#"{"brief":"x site","n_lanes":4}"#).await;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let res = post_json(&app, r#"{"brief":"solo lane","n_lanes":1}"#).await;
     assert_eq!(res.status(), StatusCode::CREATED);
 }
 
@@ -144,10 +147,11 @@ async fn invalid_run_id_is_404_everywhere() {
         format!("/api/runs/{bad}"),
         format!("/runs/{bad}"),
         format!("/{bad}"),
-        format!("/{bad}/events"),
+        format!("/{bad}/lanes"),
         format!("/{bad}/lane/0"),
         format!("/{bad}/thumb/0"),
         format!("/{bad}/source/0"),
+        format!("/lane/{bad}/0/"),
     ] {
         let res = app
             .clone()

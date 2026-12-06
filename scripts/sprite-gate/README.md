@@ -28,14 +28,21 @@ domgate.sh --selftest
 
 - Paths default to `/`; typically gate `/` and the runs/lanes page once the
   lab has one.
-- `DOMGATE_CHROMIUM` overrides the chromium binary (system chromium is
-  looked up otherwise: `chromium`, `chromium-browser`, `google-chrome`,
-  `google-chrome-stable`).
+- `DOMGATE_CHROMIUM` overrides the chromium binary. Discovery order without
+  it: PATH (`chromium`, `chromium-browser`, `google-chrome`,
+  `google-chrome-stable`), then the playwright user-space cache
+  (`~/.cache/ms-playwright/chromium-*/chrome-linux*/chrome`).
 - `DOMGATE_TIMEOUT` overrides the per-page chromium timeout (seconds,
-  default 30); the chromium invocation itself is
-  `chromium --headless=new --disable-gpu --dump-dom
-  --virtual-time-budget=12000 <url>` — the virtual-time budget lets htmx
-  polling settle before the DOM is dumped.
+  default 90 — the virtual-time budget can cost real wall-clock time on
+  slow containers); the chromium invocation itself is
+  `chromium --headless=new --no-sandbox --no-zygote --disable-gpu
+  --disable-dev-shm-usage --dump-dom --virtual-time-budget=12000 <url>` —
+  the virtual-time budget lets htmx polling settle before the DOM is
+  dumped. `--no-sandbox` (and `--no-zygote`, which goes with it in
+  containers where the zygote cannot spawn) is required on
+  containers/sprites where the setuid sandbox helper is unavailable (the
+  gate always runs headless against a local URL, never arbitrary web
+  content).
 
 Dependencies: POSIX sh, coreutils (incl. `timeout`), chromium, and one of
 curl/wget/python3 for the status fetch. Nothing else.

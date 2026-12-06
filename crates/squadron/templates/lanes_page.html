@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}Squadron — run {{ run_id }}{% endblock %}
+{% block content %}
+<div class="bg-base-200 border-b border-base-300">
+  <div class="max-w-7xl mx-auto px-4 py-4 flex flex-wrap items-center gap-3">
+    <a href="/" class="text-sm text-base-content/65 hover:text-base-content">&larr; Home</a>
+    <span class="text-base-content/25">/</span>
+    <h1 class="font-mono text-[15px] font-semibold">{{ run_id }}</h1>
+    <span class="chip {{ status_chip }}">{{ status }}</span>
+    {% if !judge_agreement.is_empty() %}
+    <span class="chip chip-no-dot chip-neutral" title="Judge reps agreeing with the winner over valid reps">judge agreement {{ judge_agreement }}</span>
+    {% endif %}
+  </div>
+</div>
+
+<div class="max-w-7xl mx-auto px-4 pt-6">
+  <!-- F25: the FULL user prompt (brief) lives at the top of the run page. -->
+  <div class="card bg-base-100 border border-base-300 rounded-xl mb-6">
+    <div class="card-body p-5 flex-row items-start gap-4">
+      <span class="chip chip-no-dot chip-neutral flex-none mt-0.5">Prompt</span>
+      <p class="min-w-0 flex-1 text-sm leading-relaxed whitespace-pre-wrap text-base-content">{{ brief }}</p>
+    </div>
+  </div>
+  {% if let Some(verdict) = judge_verdict %}
+  <div class="card bg-base-100 border border-base-300 rounded-xl mb-6">
+    <div class="card-body p-5 flex-row items-start gap-4">
+      <span class="chip chip-info chip-no-dot flex-none mt-0.5">Judge</span>
+      <p class="min-w-0 flex-1 text-sm leading-relaxed text-base-content/80">{{ verdict }}</p>
+    </div>
+  </div>
+  {% endif %}
+</div>
+
+<div class="max-w-7xl mx-auto px-4 pb-12">
+  <!-- Decision 7/11: the lanes-page poll doubles as the lane-server TTL
+       heartbeat; opening the view lazily starts the lane servers. -->
+  <div id="lanes-grid" hx-get="{{ lanes_url }}" hx-trigger="load, every 5s" hx-swap="outerHTML">
+    <div class="text-[13px] text-base-content/45">loading lanes…</div>
+  </div>
+</div>
+{% endblock %}

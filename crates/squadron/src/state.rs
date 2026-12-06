@@ -10,6 +10,7 @@ use serde_json::Value;
 use store::{Run, Store};
 use tokio::sync::RwLock;
 
+use crate::lifecycle::LaneManager;
 use crate::ratelimit::{RunLimiter, RunLimits};
 
 #[derive(Clone)]
@@ -33,6 +34,10 @@ pub struct AppState {
     pub pipeline_harness: AgentMode,
     /// Review F3: bounded anonymous run creation (per-IP + process caps).
     pub limiter: RunLimiter,
+    /// Decision 7: the lane-server lifecycle manager (lazy start, TTL cull,
+    /// /proc port registration, restarts-on-demand). Viewed/proxied lane
+    /// servers register here.
+    pub lanes: Arc<LaneManager>,
 }
 
 impl AppState {
@@ -63,6 +68,7 @@ impl AppState {
             launch_pipeline: true,
             pipeline_harness,
             limiter: RunLimiter::new(RunLimits::from_env()),
+            lanes: Arc::new(LaneManager::new()),
         }
     }
 

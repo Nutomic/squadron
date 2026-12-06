@@ -317,13 +317,24 @@ async fn gallery_snapshot_and_lane_detail_agree_on_the_screenshot_state() {
         "the gallery snapshot must carry the store's screenshot state: {json}"
     );
 
-    // The card's label logic ships in the built island bundle: a failed
-    // screenshot reads "screenshot failed" (matching the detail page), never
-    // the pending fallback.
-    let bundle =
-        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/static/island.js")).unwrap();
+    // The card's label logic ships in the server-rendered lanes fragment
+    // (decision 11: no island/SSE cards): a failed screenshot reads
+    // "screenshot failed" (matching the detail page), never a pending label.
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/{run_id}/lanes"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let frag =
+        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
     assert!(
-        bundle.contains("screenshot failed"),
-        "the card must label failed screenshots as failed"
+        frag.contains("screenshot failed"),
+        "the card must label failed screenshots as failed: {frag}"
     );
 }

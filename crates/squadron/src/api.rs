@@ -14,6 +14,21 @@ use crate::web::{client_ip, SharedState};
 /// payloads; the cap is shared with the web form handler.
 pub const MAX_BRIEF_CHARS: usize = 4000;
 
+/// Decision 9: the lane-count dropdown's explicit range — validated here so
+/// BOTH entry points (the JSON API and the dialog confirm) share one rule:
+/// `auto` (absent) or exactly 1..=8 (one worker per parallel agent, the
+/// decomposition hard cap).
+pub fn validate_lane_count(n: usize) -> Result<(), String> {
+    if (1..=crate::web::MAX_WORKERS).contains(&n) {
+        Ok(())
+    } else {
+        Err(format!(
+            "lane_count must be in range 1..={}",
+            crate::web::MAX_WORKERS
+        ))
+    }
+}
+
 pub fn router(state: SharedState) -> Router {
     Router::new()
         .route("/api/runs", get(list_runs).post(create_run))
@@ -26,6 +41,9 @@ pub fn router(state: SharedState) -> Router {
 #[derive(Debug, Deserialize)]
 pub struct CreateRunBody {
     pub brief: String,
+    /// Decision 9: the explicit lane count (None = `auto` — the decomposition
+    /// agent decides). An explicit value is validated 1..=8 here and passed
+    /// to the split agent as an "exactly N lanes" constraint.
     #[serde(default)]
     pub n_lanes: Option<usize>,
     /// Squadron Lab: the web project on disk this run iterates on (absolute
@@ -63,9 +81,13 @@ async fn create_run(
             bad_request(&format!("brief exceeds {MAX_BRIEF_CHARS} characters")).into_response(),
         );
     }
-    let n = body.n_lanes.unwrap_or(state.config.n_lanes);
-    if let Err(e) = orchestrator::PipelineConfig::validate_n(n) {
-        return Err(bad_request(&e).into_response());
+    // Decision 9: an explicit lane count is validated here (the dropdown's
+    // 1–8 range) and drives the split agent as an "exactly N lanes"
+    // constraint; absent = auto (the decomposition decides).
+    if let Some(n) = body.n_lanes {
+        if let Err(e) = validate_lane_count(n) {
+            return Err(bad_request(&e).into_response());
+        }
     }
     // Squadron Lab: the target folder must exist and be a directory when
     // given (it is copied per lane before any agent runs).
@@ -89,16 +111,31 @@ async fn create_run(
     if let Err(rejection) = state.limiter.check(&ip, &state.store).await {
         return Err(rejected(&rejection));
     }
-    let run = state
-        .start_pipeline(brief, n, state.real_harness(), target_dir)
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e })),
-            )
-                .into_response()
-        })?;
+    let run = match body.n_lanes {
+        Some(n) => {
+            // Explicit path: the cases are planned HERE (decomposition with
+            // the exact-count constraint, template fallback without a
+            // machine LLM), then the same case-driven execution machinery as
+            // the dialog confirm runs them. The stored brief stays the
+            // user's own text — the constraint rides only in the split
+            // agent's prompt data.
+            let cases = explicit_cases(&state, &brief, n).await;
+            state
+                .start_pipeline_cases(brief, cases, target_dir)
+                .await
+                .map_err(internal_json)?
+        }
+        None => {
+            let n = state.config.n_lanes;
+            if let Err(e) = orchestrator::PipelineConfig::validate_n(n) {
+                return Err(bad_request(&e).into_response());
+            }
+            state
+                .start_pipeline(brief, n, state.real_harness(), target_dir)
+                .await
+                .map_err(internal_json)?
+        }
+    };
     state.limiter.record(&ip, &run.id);
     Ok((
         StatusCode::CREATED,
@@ -108,6 +145,33 @@ async fn create_run(
             n_lanes: run.n_lanes,
         }),
     ))
+}
+
+/// Decision 9: the explicit-count case planning for the JSON API. The
+/// decomposition runs with the "exactly N lanes" constraint in the brief
+/// data; its output is normalized to exactly N (truncate over-production,
+/// top up from the template angles), and without a machine LLM the
+/// deterministic template fallback produces all N cases.
+async fn explicit_cases(state: &SharedState, brief: &str, n: usize) -> Vec<serde_json::Value> {
+    let session = format!("api-{}", uuid::Uuid::new_v4().simple());
+    let cases = match state.machine_llm().await {
+        Some(llm) => {
+            let constrained = crate::web::constrained_brief(brief, Some(n));
+            orchestrator::decompose_brief(&llm, &session, &constrained)
+                .await
+                .cases
+        }
+        None => Vec::new(),
+    };
+    crate::web::normalize_case_count(cases, brief, n)
+}
+
+fn internal_json(e: String) -> axum::response::Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({ "error": e })),
+    )
+        .into_response()
 }
 
 async fn list_runs(

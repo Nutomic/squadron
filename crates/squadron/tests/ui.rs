@@ -6,12 +6,12 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
-use futures::StreamExt;
 use http_body_util::BodyExt;
 use orchestrator::PipelineConfig;
 use store::Store;
 use tower::ServiceExt;
 
+use squadron::lifecycle::LaneManager;
 use squadron::{router, AppState};
 
 const STATIC_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/static");
@@ -39,6 +39,26 @@ async fn app() -> (axum::Router, Store) {
         MOCK_CONNECT_INFO,
     ));
     (app, store)
+}
+
+/// Like `app`, but also returns the shared lane-server manager so router
+/// tests can observe the lifecycle registry (decision 7).
+async fn app_with_lanes() -> (axum::Router, Store, Arc<LaneManager>) {
+    let store = Store::connect_in_memory().await.unwrap();
+    store.migrate().await.unwrap();
+    store
+        .set_config("base_url", "https://lab.local/v1/chat/completions")
+        .await
+        .unwrap();
+    let state = AppState::new(store.clone(), PipelineConfig::default())
+        .with_fixtures(true)
+        .with_static_dir(PathBuf::from(STATIC_DIR))
+        .without_pipeline();
+    let lanes = Arc::clone(&state.lanes);
+    let app = router(Arc::new(state)).layer(axum::extract::connect_info::MockConnectInfo(
+        MOCK_CONNECT_INFO,
+    ));
+    (app, store, lanes)
 }
 
 async fn body_string(body: Body) -> String {
@@ -92,11 +112,11 @@ fn cases_json(n: usize, brief: &str) -> serde_json::Value {
     })
 }
 
-/// Wave C: the landing page carries the brief textarea, sample chips and the
-/// dialog island mount — the n_lanes selector is gone (the dialog owns the
-/// lane count).
+/// Wave C / decision 9: the landing page carries the brief textarea, sample
+/// chips, the dialog island mount, and the lane-count dropdown NEXT TO the
+/// prompt input (`auto` default + explicit 1–8).
 #[tokio::test]
-async fn index_renders_form_chips_and_dialog_island() {
+async fn index_renders_form_chips_dropdown_and_dialog_island() {
     let (app, _) = app().await;
     let res = app
         .clone()
@@ -108,10 +128,59 @@ async fn index_renders_form_chips_and_dialog_island() {
     assert!(html.contains(r#"name="brief""#));
     assert!(html.contains("launch-island"));
     assert!(html.contains("data-csrf-token"));
-    assert!(!html.contains(r#"name="n""#), "n_lanes input removed");
+    // Decision 9: the lane-count dropdown with `auto` first, then 1..=8.
+    assert!(html.contains(r#"id="lane-count""#));
+    assert!(html.contains(r#"<option value="auto">auto — the planner decides</option>"#));
+    assert!(html.contains(r#"<option value="1">1 lane</option>"#));
+    assert!(html.contains(r#"<option value="8">8 lanes</option>"#));
+    assert!(!html.contains(r#"<option value="9""#), "hard cap is 8");
     assert!(html.contains("Netscape-era"));
     assert!(html.contains("arcade"));
     assert!(html.contains("Sprite product"));
+    // The runs card grid mounts on the home page (decision 9) and polls the
+    // fragment every 5s (decision 11 — htmx polling only).
+    assert!(html.contains(r#"id="runs-list""#));
+    assert!(html.contains(r#"hx-get="/runs/cards""#));
+    assert!(html.contains("every 5s"));
+}
+
+/// Decision 9: an explicit lane count flows preview → confirm; the confirm
+/// enforces "exactly N workers".
+#[tokio::test]
+async fn confirm_with_explicit_lane_count_enforces_exactly_n() {
+    let (app, store) = app().await;
+    // Match: run created with exactly N lanes.
+    let res = post_run(
+        &app,
+        serde_json::json!({"brief": "explicit count", "lane_count": 3,
+            "cases": (0..3).map(|i| serde_json::json!({"label": format!("w{i}"), "impl_prompt": format!("p{i}")})).collect::<Vec<_>>()}),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let value: serde_json::Value =
+        serde_json::from_str(&body_string(res.into_body()).await).unwrap();
+    assert_eq!(value["n_lanes"], serde_json::json!(3));
+
+    // Mismatch: "exactly N lanes" is a contract, not a hint.
+    let res = post_run(
+        &app,
+        serde_json::json!({"brief": "mismatch", "lane_count": 4, "cases": cases_json(2, "x")["cases"]}),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let body = body_string(res.into_body()).await;
+    assert!(body.contains("lane_count"), "body: {body}");
+
+    // Out-of-range explicit counts are rejected before anything persists.
+    for n in [0usize, 9] {
+        let res = post_run(
+            &app,
+            serde_json::json!({"brief": "range", "lane_count": n, "cases": cases_json(2, "x")["cases"]}),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "lane_count={n}");
+    }
+    assert_eq!(store.list_runs().await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -151,126 +220,24 @@ async fn confirm_requires_cases_and_owns_lane_count() {
     assert_eq!(run.n_lanes, 2);
 }
 
+/// Decision 9: the runs card grid — newest → oldest, one card per run with
+/// prompt text, status and cost.
 #[tokio::test]
-async fn runs_page_and_fragment_list_runs() {
+async fn runs_cards_list_runs_newest_first() {
     let (app, store) = app().await;
-    let run = store
-        .create_run("a site about sleeping VMs", 4, 1_732_020_000_000)
+    let older = store
+        .create_run("an older site about sleeping VMs", 4, 1_732_020_000_000)
         .await
         .unwrap();
-    for res in [
-        app.clone()
-            .oneshot(Request::builder().uri("/runs").body(Body::empty()).unwrap())
-            .await
-            .unwrap(),
-        app.clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/runs/table")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap(),
-    ] {
-        assert_eq!(res.status(), StatusCode::OK);
-        let html = body_string(res.into_body()).await;
-        assert!(html.contains(&run.id));
-        assert!(html.contains("a site about sleeping VMs"));
-        assert!(html.contains("queued"));
-    }
-}
-
-/// The 5s htmx poll on #runs-table must receive ONLY the table fragment: the
-/// calibration block (rendered once on the static /runs page) must never be
-/// part of the polled response, or every swap re-inserts it — and since the
-/// swapped-in fragment also carries id="runs-table", each copy polls too and
-/// the page fills with dozens of identical calibration tables.
-#[tokio::test]
-async fn runs_table_fragment_excludes_calibration_and_single_id() {
-    let (app, store) = app().await;
-    // Seed a judged run with validator findings so the calibration block is
-    // actually non-empty on /runs.
-    let run = store.create_run("brief", 2, 100).await.unwrap();
-    store.insert_lane(&run.id, 0, "{}").await.unwrap();
-    store
-        .start_impl(&run.id, 0, Some("/tmp/lane-0"), "glm-5.3-flash", 0, 0)
-        .await
-        .unwrap();
-    store
-        .start_validation(&run.id, 0, "deepseek-v4.1-flash", 0, 0)
-        .await
-        .unwrap();
-    store
-        .set_validator_report(
-            &run.id,
-            0,
-            r#"{"features":[],"bugs":["crash on load"],"security":[]}"#,
-        )
-        .await
-        .unwrap();
-    store
-        .finish_validation(&run.id, 0, "pass", "summary", 80.0)
-        .await
-        .unwrap();
-    store
-        .finish_run(&run.id, "judged", "Winner.", 0, Some(1.0), 200)
-        .await
-        .unwrap();
-
-    let runs_html = body_string(
-        app.clone()
-            .oneshot(Request::builder().uri("/runs").body(Body::empty()).unwrap())
-            .await
-            .unwrap()
-            .into_body(),
-    )
-    .await;
-    assert_eq!(
-        runs_html.matches("Validator calibration").count(),
-        1,
-        "calibration renders exactly once on /runs: {runs_html}"
-    );
-    assert!(runs_html.contains("Flagged on lost"));
-
-    let frag = body_string(
-        app.clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/runs/table")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap()
-            .into_body(),
-    )
-    .await;
-    assert!(
-        !frag.contains("Validator calibration"),
-        "polled fragment must not contain the calibration block: {frag}"
-    );
-    assert_eq!(
-        frag.matches(r#"id="runs-table""#).count(),
-        1,
-        "fragment carries exactly one #runs-table (duplicated ids each poll): {frag}"
-    );
-}
-
-/// F25: the whole runs-table row links to the run page, the run id column is
-/// hidden (the brief column got the space), and a lanes column shows n_lanes.
-#[tokio::test]
-async fn runs_table_rows_are_clickable_without_id_column_and_show_lanes() {
-    let (app, store) = app().await;
-    let run = store
-        .create_run("a site about sleeping VMs", 4, 1_732_020_000_000)
+    let newer = store
+        .create_run("a NEWER site about awake VMs", 2, 1_732_020_999_000)
         .await
         .unwrap();
     let res = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/runs/table")
+                .uri("/runs/cards")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -278,48 +245,120 @@ async fn runs_table_rows_are_clickable_without_id_column_and_show_lanes() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     let html = body_string(res.into_body()).await;
-    // Row click affordance: the row carries the target href as data.
-    assert!(
-        html.contains(&format!(r#"data-run-link="/{}""#, run.id)),
-        "row must be clickable: {html}"
-    );
-    // Lanes column present with the run's lane count.
-    assert!(html.contains("<th>Lanes</th>"), "lanes column: {html}");
-    assert!(html.contains(">4</td>"), "lane count rendered: {html}");
-    // Brief column has the freed space: the full brief, no truncation.
-    assert!(html.contains("a site about sleeping VMs"));
-    // Id column hidden: no mono id link, no "Run" column header.
-    assert!(
-        !html.contains("<th>Run</th>"),
-        "run id column header must be gone: {html}"
-    );
-    assert!(
-        !html.contains("font-mono text-[13px] font-medium text-base-content hover:text-primary"),
-        "the mono id link must be gone: {html}"
-    );
+    assert!(html.contains(r#"id="runs-list""#));
+    assert!(html.contains("an older site about sleeping VMs"));
+    assert!(html.contains("a NEWER site about awake VMs"));
+    assert!(html.contains("queued"));
+    assert!(html.contains("chip"));
+    // Newest first: the newer run's card appears before the older one.
+    let newer_at = html.find("a NEWER site about awake VMs").unwrap();
+    let older_at = html.find("an older site about sleeping VMs").unwrap();
+    assert!(newer_at < older_at, "runs must render newest → oldest");
+    let _ = (older, newer);
 }
 
-/// The empty state is unchanged (no lanes column in the empty fragment).
+/// Decision 9: chain children render to the RIGHT of their parent — the
+/// child's card sits inside a LATER generation column of the same chain row.
 #[tokio::test]
-async fn runs_table_empty_state_unchanged() {
-    let (app, _) = app().await;
+async fn chain_children_render_to_the_right_of_their_parent() {
+    let (app, store) = app().await;
+    let parent = store
+        .create_run("the parent arcade build", 2, 1_732_020_000_000)
+        .await
+        .unwrap();
+    let child = store
+        .create_chained_run(
+            "follow-up: darker palette",
+            2,
+            1_732_020_500_000,
+            &parent.id,
+            "chain-1",
+        )
+        .await
+        .unwrap();
     let res = app
+        .clone()
         .oneshot(
             Request::builder()
-                .uri("/runs/table")
+                .uri("/runs/cards")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    let empty_html = body_string(res.into_body()).await;
-    assert!(empty_html.contains("No runs yet"));
-    assert!(!empty_html.contains("<th>Lanes</th>"));
-    assert!(!empty_html.contains("data-run-link"));
+    assert_eq!(res.status(), StatusCode::OK);
+    let html = body_string(res.into_body()).await;
+    // One chain row holds both runs; two generation columns.
+    assert_eq!(html.matches("chain-row").count(), 1, "html: {html}");
+    assert_eq!(html.matches(r#"class="chain-col""#).count(), 2);
+    let parent_at = html.find("the parent arcade build").unwrap();
+    let child_at = html.find("follow-up: darker palette").unwrap();
+    assert!(
+        parent_at < child_at,
+        "the child must render to the RIGHT of its parent: {html}"
+    );
+    let _ = child;
 }
 
+/// The 5s htmx poll swaps the fragment under ONE stable id: exactly one
+/// `id="runs-list"` per response (the calibration-duplicate class of bug).
 #[tokio::test]
-async fn gallery_renders_island_with_csp() {
+async fn runs_cards_fragment_carries_exactly_one_runs_list_id() {
+    let (app, store) = app().await;
+    store
+        .create_run("grid test", 2, 1_732_020_000_000)
+        .await
+        .unwrap();
+    let frag = body_string(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/runs/cards")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body(),
+    )
+    .await;
+    assert_eq!(
+        frag.matches(r#"id="runs-list""#).count(),
+        1,
+        "fragment carries exactly one #runs-list: {frag}"
+    );
+}
+
+/// Decision 9: the empty card grid renders its own empty state, no cards.
+#[tokio::test]
+async fn runs_cards_empty_state() {
+    let (app, _) = app().await;
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri("/runs/cards")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let html = body_string(res.into_body()).await;
+    assert!(html.contains("No runs yet"));
+    assert!(html.contains("prompt bar above"));
+    assert!(
+        !html.contains("run-card"),
+        "no cards in the empty state: {html}"
+    );
+    // Strict CSP: no inline styles anywhere in the fragment.
+    assert!(!html.contains(r#"style=""#));
+    assert!(!html.contains("<table"), "no legacy table in the card grid");
+}
+
+/// Decision 7/11: the lanes view is a server-rendered page whose grid is an
+/// htmx fragment polled every 5s (the TTL heartbeat) — no SSE, no island.
+#[tokio::test]
+async fn lanes_view_renders_htmx_poll_with_strict_csp() {
     let (app, store) = app().await;
     let run = store
         .create_run("gallery test", 3, 1_732_020_000_000)
@@ -345,24 +384,39 @@ async fn gallery_renders_island_with_csp() {
         .to_owned();
     let referrer = res.headers().get("referrer-policy").unwrap().clone();
     let html = body_string(res.into_body()).await;
-    assert!(html.contains("data-run-id"));
-    assert!(html.contains(&format!("data-events-url=\"/{}/events\"", run.id)));
-    assert!(html.contains("/static/island.js"));
-    assert!(csp.contains("frame-src 'self' https://*.sprites.app"));
+    assert!(html.contains(r#"id="lanes-grid""#));
+    assert!(html.contains(&format!(r#"hx-get="/{}/lanes""#, run.id)));
+    assert!(html.contains("every 5s"));
+    assert!(
+        !html.contains("text/event-stream"),
+        "no SSE anywhere (decision 11)"
+    );
     assert!(csp.contains("default-src 'self'"));
+    assert!(csp.contains("script-src 'self'"));
+    assert!(!csp.contains("sprites.app"), "no legacy sprite origins");
     assert_eq!(referrer, "no-referrer");
 }
 
-/// F31: terminal runs must hydrate a settled state, not a live-stream chip
-/// that reconnects forever after the server closes the run's SSE hub.
+/// Terminal runs render their settled status server-side (no reconnecting
+/// live dot — the old SSE hydrate path is gone with the island).
 #[tokio::test]
-async fn gallery_hydrates_terminal_status_without_live_dot() {
+async fn lanes_view_renders_terminal_status_settled() {
     let (app, store) = app().await;
     let run = store
-        .create_run("terminal gallery test", 2, 1_732_020_000_000)
+        .create_run("terminal lanes test", 2, 1_732_020_000_000)
         .await
         .unwrap();
-    store.update_run_status(&run.id, "judged").await.unwrap();
+    store
+        .finish_run(
+            &run.id,
+            "judged",
+            "winner card",
+            0,
+            Some(1.0),
+            1_732_020_999_000,
+        )
+        .await
+        .unwrap();
     let res = app
         .clone()
         .oneshot(
@@ -376,22 +430,17 @@ async fn gallery_hydrates_terminal_status_without_live_dot() {
     assert_eq!(res.status(), StatusCode::OK);
     let html = body_string(res.into_body()).await;
     assert!(
-        html.contains("data-run-status=\"judged\""),
-        "terminal status must reach the island: {html}"
+        html.contains(r#"class="chip chip-success">judged"#),
+        "{html}"
     );
     assert!(
-        html.contains(&format!("data-snapshot-url=\"/api/runs/{}\"", run.id)),
-        "terminal runs need a one-shot snapshot: {html}"
-    );
-    assert!(html.contains("chip-no-dot\">final"), "settled chip: {html}");
-    assert!(
-        !html.contains("chip-pulse\">connecting"),
-        "no live dot on a terminal run: {html}"
+        html.contains("winner card"),
+        "the judge verdict renders: {html}"
     );
 }
 
 /// F25: the run page shows the FULL user prompt (brief) prominently at the
-/// top, outside the SSE island (server-rendered, no JS required).
+/// top, server-rendered (no JS required).
 #[tokio::test]
 async fn run_page_shows_the_full_brief() {
     let (app, store) = app().await;
@@ -432,11 +481,13 @@ async fn unknown_run_404() {
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
 }
 
+/// Decision 11: the lanes fragment replaces the SSE snapshot — the 5s poll
+/// payload carries the same per-lane data (state, cost, idx).
 #[tokio::test]
-async fn events_stream_full_state_snapshot() {
+async fn lanes_fragment_carries_lane_state_and_cost() {
     let (app, store) = app().await;
     let run = store
-        .create_run("sse test", 2, 1_732_020_000_000)
+        .create_run("lanes fragment test", 2, 1_732_020_000_000)
         .await
         .unwrap();
     store.insert_lane(&run.id, 0, "{}").await.unwrap();
@@ -461,47 +512,35 @@ async fn events_stream_full_state_snapshot() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri(format!("/{}/events", run.id))
+                .uri(format!("/{}/lanes", run.id))
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
-    assert!(res
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .starts_with("text/event-stream"));
-    let body = res.into_body();
-    let first = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        let mut stream = body.into_data_stream();
-        stream.next().await.unwrap().unwrap()
-    })
-    .await
-    .expect("SSE first frame timed out");
-    let frame = String::from_utf8(first.to_vec()).unwrap();
-    assert!(frame.starts_with("data: "));
-    for key in [
-        "\"run\":",
-        "\"lanes\":",
-        "\"ts\":",
-        "\"costUsd\":0.25",
-        "\"idx\":0",
-    ] {
-        assert!(frame.contains(key), "missing {key} in {frame}");
+    assert!(
+        !res.headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream"),
+        "the poll is a plain HTML fragment, not SSE"
+    );
+    let html = body_string(res.into_body()).await;
+    assert!(html.contains(r#"id="lanes-grid""#));
+    for needle in ["$0.25", "running", "glm-5.3-flash", "0.25"] {
+        assert!(html.contains(needle), "missing {needle}: {html}");
     }
 }
 
-/// F25: the SSE snapshot carries each lane's user-visible case prompt
-/// (implPrompt) so the run page lane cards can show it.
+/// F25: the lanes fragment shows each lane's user-visible case label.
 #[tokio::test]
-async fn events_snapshot_carries_lane_impl_prompt() {
+async fn lanes_fragment_carries_case_labels() {
     let (app, store) = app().await;
     let run = store
-        .create_run("lane prompt test", 2, 1_732_020_000_000)
+        .create_run("lane label test", 2, 1_732_020_000_000)
         .await
         .unwrap();
     store
@@ -512,44 +551,69 @@ async fn events_snapshot_carries_lane_impl_prompt() {
         )
         .await
         .unwrap();
+    // A variant-only lane (no label/angle key) falls back to "lane N".
     store
-        .insert_lane(&run.id, 1, r#"{"angle":"a","stack":"s","tone":"t"}"#)
+        .insert_lane(&run.id, 1, r#"{"stack":"s","tone":"t"}"#)
         .await
         .unwrap();
     let res = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri(format!("/{}/events", run.id))
+                .uri(format!("/{}/lanes", run.id))
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
-    let body = res.into_body();
-    let first = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        let mut stream = body.into_data_stream();
-        stream.next().await.unwrap().unwrap()
-    })
-    .await
-    .expect("SSE first frame timed out");
-    let frame = String::from_utf8(first.to_vec()).unwrap();
+    let html = body_string(res.into_body()).await;
+    assert!(html.contains("green"), "case label renders: {html}");
     assert!(
-        frame.contains(r#""implPrompt":"green arcade landing page for the brief""#),
-        "case-driven lane must carry implPrompt: {frame}"
+        html.contains("lane 1"),
+        "variant-only lane falls back: {html}"
     );
-    // Template-fallback lane (classic variant shape): exactly one implPrompt
-    // on the page (the case-driven lane's), none invented for variant lanes.
-    assert_eq!(
-        frame.matches("implPrompt").count(),
-        1,
-        "only the case-driven lane carries implPrompt: {frame}"
+    assert!(
+        !html.contains("green arcade landing page for the brief"),
+        "case PROMPTS are detail-page material, not card labels: {html}"
     );
 }
 
+/// Decision 7: a lane with a folder copy gets its live link through the
+/// STABLE proxy path (survives restarts), not a raw loopback URL.
 #[tokio::test]
-async fn lane_detail_renders_sandboxed_iframe_and_plain_text_validator() {
+async fn lanes_fragment_links_live_through_the_proxy() {
+    let (app, store) = app().await;
+    let run = store
+        .create_run("proxy link test", 1, 1_732_020_000_000)
+        .await
+        .unwrap();
+    store.insert_lane(&run.id, 0, "{}").await.unwrap();
+    store
+        .start_impl(&run.id, 0, Some("/tmp/lane-0"), "m", 0, 0)
+        .await
+        .unwrap();
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/{}/lanes", run.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let html = body_string(res.into_body()).await;
+    assert!(
+        html.contains(&format!(r#"href="/lane/{}/0/""#, run.id)),
+        "live link must use the proxy path: {html}"
+    );
+}
+
+/// Decision 7: the lane detail's live preview routes through the proxy path
+/// (the iframe src is the proxy; the raw loopback URL only labels the bar).
+#[tokio::test]
+async fn lane_detail_renders_sandboxed_iframe_through_the_proxy() {
     let (app, store) = app().await;
     let run = store
         .create_run("detail test", 2, 1_732_020_000_000)
@@ -567,7 +631,6 @@ async fn lane_detail_renders_sandboxed_iframe_and_plain_text_validator() {
         )
         .await
         .unwrap();
-    // Squadron Lab: the lane's live preview addresses its LOCAL site.
     store
         .set_lane_impl_url(&run.id, 0, Some("http://127.0.0.1:8081/"))
         .await
@@ -599,7 +662,14 @@ async fn lane_detail_renders_sandboxed_iframe_and_plain_text_validator() {
     assert!(!html.contains("allow-forms"));
     assert!(!html.contains("allow-top-navigation"));
     assert!(html.contains(r#"referrerpolicy="no-referrer""#));
-    assert!(html.contains(r#"src="http://127.0.0.1:8081/""#));
+    assert!(
+        html.contains(&format!(r#"src="/lane/{}/0/""#, run.id)),
+        "the iframe loads through the proxy: {html}"
+    );
+    assert!(
+        html.contains("http://127.0.0.1:8081/"),
+        "the raw URL is the address-bar label: {html}"
+    );
     assert!(html.contains("&lt;script&gt;"));
     assert!(!html.contains("<script>alert"));
     assert!(html.contains("Features: nice page"));
@@ -674,8 +744,7 @@ async fn lane_detail_renders_report_arrays_and_plain_quality_number() {
     );
 }
 
-/// F31: the tokei button/dialog and its one-off fragment endpoint are gone;
-/// shared tokei stats still feed the lane card's Files / LOC display.
+/// F31: the tokei button/dialog and its one-off fragment endpoint are gone.
 #[tokio::test]
 async fn tokei_dialog_and_endpoint_are_gone() {
     let (app, store) = app().await;
@@ -758,6 +827,51 @@ async fn thumb_gated_on_done_state() {
     let _ = std::fs::remove_file(&png);
 }
 
+/// Decision 9: a judged run's card shows the WINNER's screenshot.
+#[tokio::test]
+async fn run_card_carries_winner_screenshot_when_captured() {
+    let (app, store) = app().await;
+    let run = store
+        .create_run("winner thumb test", 2, 1_732_020_000_000)
+        .await
+        .unwrap();
+    store.insert_lane(&run.id, 0, "{}").await.unwrap();
+    store.insert_lane(&run.id, 1, "{}").await.unwrap();
+    let png = std::env::temp_dir().join(format!("squadron-winner-{}.png", std::process::id()));
+    std::fs::write(&png, b"\x89PNG fake bytes").unwrap();
+    store
+        .set_screenshot_state(&run.id, 1, "done", Some(png.to_str().unwrap()))
+        .await
+        .unwrap();
+    store
+        .finish_run(
+            &run.id,
+            "judged",
+            "winner card",
+            1,
+            Some(1.0),
+            1_732_020_999_000,
+        )
+        .await
+        .unwrap();
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/runs/cards")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let html = body_string(res.into_body()).await;
+    assert!(
+        html.contains(&format!(r#"src="/{}/thumb/1""#, run.id)),
+        "the winner's screenshot renders on the card: {html}"
+    );
+    let _ = std::fs::remove_file(&png);
+}
+
 #[tokio::test]
 async fn source_download_serves_tarball_attachment() {
     let (app, store) = app().await;
@@ -836,14 +950,15 @@ async fn fixture_snapshot_matches_contract() {
     assert_eq!(lanes.len(), 3);
 }
 
+/// The fixture lanes page + polled fragment render without SSE (decision 11).
 #[tokio::test]
-async fn fixture_gallery_and_events_served() {
+async fn fixture_lanes_page_and_fragment_served() {
     let (app, _) = app().await;
     let res = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/__fixtures/gallery")
+                .uri("/__fixtures/lanes-page")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -851,28 +966,26 @@ async fn fixture_gallery_and_events_served() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     let html = body_string(res.into_body()).await;
-    assert!(html.contains(r#"data-events-url="/__fixtures/events""#));
+    assert!(html.contains(r#"hx-get="/__fixtures/lanes""#));
     let res = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/__fixtures/events")
+                .uri("/__fixtures/lanes")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
-    let body = res.into_body();
-    let first = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        let mut stream = body.into_data_stream();
-        stream.next().await.unwrap().unwrap()
-    })
-    .await
-    .expect("fixture SSE timed out");
-    assert!(String::from_utf8(first.to_vec())
-        .unwrap()
-        .contains("data: "));
+    let html = body_string(res.into_body()).await;
+    assert!(html.contains(r#"id="lanes-grid""#));
+    assert!(html.contains("fixture lane 1"));
+    assert!(html.contains("winner"));
+    assert!(
+        !html.contains("text/event-stream"),
+        "no SSE in the fixture UI"
+    );
 }
 
 #[tokio::test]
@@ -972,12 +1085,41 @@ async fn api_post_run_creates_run_without_html_redirect() {
     assert_eq!(store.list_lanes(&run_id).await.unwrap().len(), 4);
 }
 
-/// R2-3#5: out-of-range n_lanes is a client error (400 + JSON), never a 500.
-/// n_lanes=2 is valid now (spec: validation mini-swarm size).
+/// Decision 9: the JSON API's explicit lane count flows through api.rs
+/// validation ("exactly N lanes" as the split agent's constraint).
+#[tokio::test]
+async fn api_post_run_explicit_lane_count_creates_exactly_n_lanes() {
+    let (app, store) = app().await;
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/runs")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"brief":"api explicit","n_lanes":3}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let value: serde_json::Value =
+        serde_json::from_str(&body_string(res.into_body()).await).unwrap();
+    let run_id = value.get("run_id").unwrap().as_str().unwrap().to_owned();
+    let lanes = store.list_lanes(&run_id).await.unwrap();
+    assert_eq!(lanes.len(), 3, "exactly 3 lanes for lane_count=3");
+    for lane in &lanes {
+        let variant: serde_json::Value = serde_json::from_str(&lane.variant_json).unwrap();
+        assert!(variant["impl_prompt"].as_str().is_some());
+    }
+}
+
+/// R2-3#5: out-of-range lane counts are client errors (400 + JSON).
+/// Decision 9: the explicit range is 1..=8 — a single lane is valid now.
 #[tokio::test]
 async fn api_post_run_rejects_bad_n_lanes_with_400_json() {
     let (app, store) = app().await;
-    for n in [1, 11] {
+    for n in [0usize, 9, 11] {
         let res = app
             .clone()
             .oneshot(
@@ -1005,15 +1147,16 @@ async fn api_post_run_rejects_bad_n_lanes_with_400_json() {
                 .method("POST")
                 .uri("/api/runs")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"brief":"mini swarm","n_lanes":2}"#))
+                .body(Body::from(r#"{"brief":"solo","n_lanes":1}"#))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(res.status(), StatusCode::CREATED, "n_lanes=2 must be valid");
-    let value: serde_json::Value =
-        serde_json::from_str(&body_string(res.into_body()).await).unwrap();
-    assert_eq!(value.get("n_lanes").unwrap(), &2);
+    assert_eq!(
+        res.status(),
+        StatusCode::CREATED,
+        "lane_count=1 must be valid"
+    );
 }
 
 /// R2-3#5: briefs are capped at 4000 chars on both the API and the confirm.
@@ -1045,7 +1188,7 @@ async fn api_and_confirm_reject_overlong_brief() {
     assert_eq!(store.list_runs().await.unwrap().len(), 1);
 }
 
-/// R2-3#3: malformed run ids 404 on the gallery page and the API route.
+/// R2-3#3: malformed run ids 404 on the lanes view and the API route.
 #[tokio::test]
 async fn invalid_run_id_is_404_on_gallery_and_api() {
     let (app, _) = app().await;
@@ -1054,6 +1197,7 @@ async fn invalid_run_id_is_404_on_gallery_and_api() {
         format!("/{bad}"),
         format!("/api/runs/{bad}"),
         "/runs/x".to_owned(),
+        format!("/{bad}/lanes"),
     ] {
         let res = app
             .clone()
@@ -1085,7 +1229,12 @@ async fn static_assets_keep_max_age_while_pages_no_store() {
     );
     let res = app
         .clone()
-        .oneshot(Request::builder().uri("/runs").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/runs/cards")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -1171,46 +1320,34 @@ async fn full_csp_snapshot_and_inline_script_escaped() {
 /// Review F15: the deployed surface round — empty-state placement, sample
 /// chip labels, robots.txt, HSTS, Secure CSRF cookie.
 #[tokio::test]
-async fn runs_page_empty_state_renders_outside_the_table() {
+async fn runs_cards_empty_state_renders_outside_a_table() {
     let (app, _) = app().await;
-    for uri in ["/runs", "/runs/table"] {
-        let res = app
-            .clone()
-            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
-        let html = body_string(res.into_body()).await;
-        assert!(html.contains("No runs yet"), "GET {uri}");
-        assert!(html.contains("Launch one"), "GET {uri}");
-        assert!(html.contains("squadron.nutomic.com/…"), "GET {uri}");
-        // No runs means no <table> at all: the empty state must not sit
-        // inside the min-width table that clips it on small screens.
-        assert!(!html.contains("<table"), "GET {uri}");
-    }
-}
-
-#[tokio::test]
-async fn runs_page_with_rows_renders_the_table() {
-    let (app, store) = app().await;
-    store
-        .create_run("table test", 3, 1_732_020_000_000)
-        .await
-        .unwrap();
     let res = app
         .clone()
-        .oneshot(Request::builder().uri("/runs").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/runs/cards")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     let html = body_string(res.into_body()).await;
-    assert!(html.contains("<table"));
-    assert!(!html.contains("No runs yet"));
+    assert!(html.contains("No runs yet"));
+    assert!(
+        !html.contains("<table"),
+        "the card grid must not regress to a table: {html}"
+    );
+    assert!(
+        !html.contains(r#"style=""#),
+        "strict CSP: no inline styles: {html}"
+    );
 }
 
 /// F27: the three terminal outcomes render as distinct badges — judged
 /// (green), partial (amber/warning: some lanes validated, some failed), failed
-/// (red) — in both the runs table and the run page header.
+/// (red) — in the card grid and the run page header.
 #[tokio::test]
 async fn status_badges_render_judged_partial_and_failed() {
     let (app, store) = app().await;
@@ -1256,7 +1393,7 @@ async fn status_badges_render_judged_partial_and_failed() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/runs/table")
+                .uri("/runs/cards")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1265,7 +1402,7 @@ async fn status_badges_render_judged_partial_and_failed() {
     let html = body_string(res.into_body()).await;
     assert!(
         html.contains(&chip("chip-warning", "partial")),
-        "partial badge (amber) must render in the runs table: {html}"
+        "partial badge (amber) must render in the card grid: {html}"
     );
     assert!(html.contains(&chip("chip-success", "judged")));
     assert!(html.contains(&chip("chip-error", "failed")));
@@ -1333,10 +1470,9 @@ async fn index_meta_and_mobile_nav_present() {
         .unwrap();
     let html = body_string(res.into_body()).await;
     assert!(html.contains(r#"<meta name="description""#));
-    assert!(html.contains(r#"property="og:title""#));
     assert!(html.contains(r#"name="theme-color""#));
-    assert!(html.contains("one prompt, N agents, one winner"));
-    // The lone nav link is visible at all widths (no `hidden sm:flex`).
+    assert!(html.contains("one prompt, N lanes, one winner"));
+    // The header controls are visible at all widths (no `hidden sm:flex`).
     assert!(!html.contains("hidden sm:flex"));
 }
 
@@ -1369,12 +1505,21 @@ fn inline_svgs_declare_intrinsic_dimensions() {
 }
 
 #[tokio::test]
-async fn header_star_svg_is_intrinsically_sized() {
-    let (app, _) = app().await;
-    for uri in ["/", "/runs"] {
+async fn header_logo_svg_is_intrinsically_sized() {
+    let (app, store) = app().await;
+    let run = store
+        .create_run("header test", 2, 1_732_020_000_000)
+        .await
+        .unwrap();
+    for uri in ["/".to_owned(), format!("/{}", run.id)] {
         let res = app
             .clone()
-            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri(uri.clone())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
@@ -1386,16 +1531,18 @@ async fn header_star_svg_is_intrinsically_sized() {
     }
 }
 
+/// Decision 12: the gear button is the only nav chrome besides the logo.
 #[tokio::test]
-async fn runs_nav_pill_has_aria_current() {
+async fn header_carries_settings_gear_and_new_run() {
     let (app, _) = app().await;
     let res = app
         .clone()
-        .oneshot(Request::builder().uri("/runs").body(Body::empty()).unwrap())
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
         .await
         .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
     let html = body_string(res.into_body()).await;
-    assert!(html.contains(r#"aria-current="page""#));
+    assert!(html.contains(r#"href="/settings""#), "gear present: {html}");
 }
 
 #[tokio::test]
@@ -1447,131 +1594,10 @@ async fn hsts_and_secure_csrf_cookie_set() {
     assert!(cookie.contains("SameSite=Lax"), "cookie: {cookie}");
 }
 
-/// R2 finding 6: a stream attached to an already-terminal run sends exactly
-/// one snapshot and ends — no perpetual DB polling.
+/// Track C: the lanes view shows the judge agreement chip with the operative
+/// rung.
 #[tokio::test]
-async fn sse_stream_ends_for_terminal_run() {
-    let (app, store) = app().await;
-    let run = store
-        .create_run("terminal sse test", 2, 1_732_020_000_000)
-        .await
-        .unwrap();
-    store
-        .finish_run(
-            &run.id,
-            "judged",
-            "verdict card",
-            1,
-            Some(1.0),
-            1_732_020_999_000,
-        )
-        .await
-        .unwrap();
-    let res = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!("/{}/events", run.id))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = res.into_body();
-    let frames = tokio::time::timeout(std::time::Duration::from_secs(5), async move {
-        let mut stream = body.into_data_stream();
-        let mut frames = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            frames.push(chunk.unwrap());
-        }
-        frames
-    })
-    .await
-    .expect("terminal SSE stream did not end");
-    assert!(
-        !frames.is_empty(),
-        "the final snapshot is still delivered once"
-    );
-    assert!(frames.iter().any(|f| {
-        let s = String::from_utf8_lossy(f);
-        s.starts_with("data: ") && s.contains("\"status\":\"judged\"")
-    }));
-    assert!(
-        !frames
-            .iter()
-            .any(|f| String::from_utf8_lossy(f).contains(": hb")),
-        "no heartbeats are needed for a terminal run"
-    );
-}
-
-/// R2 finding 6: the hub payload is the wake signal; when it reports a
-/// terminal status the stream delivers the final snapshot and ends.
-#[tokio::test]
-async fn sse_stream_ends_when_hub_reports_terminal_status() {
-    let store = Store::connect_in_memory().await.unwrap();
-    store.migrate().await.unwrap();
-    let state = AppState::new(store.clone(), PipelineConfig::default())
-        .with_fixtures(true)
-        .with_static_dir(PathBuf::from(STATIC_DIR))
-        .without_pipeline();
-    let run = store
-        .create_run("hub sse test", 2, 1_732_020_000_000)
-        .await
-        .unwrap();
-    store.insert_lane(&run.id, 0, "{}").await.unwrap();
-
-    // Register a hub for the run the way start_pipeline does.
-    let hub = orchestrator::SseHub::new(16);
-    state.hubs.write().await.insert(run.id.clone(), hub.clone());
-    let app = router(Arc::new(state));
-
-    let res = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!("/{}/events", run.id))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = res.into_body();
-
-    // Wake the stream with a terminal hub payload.
-    hub.publish(orchestrator::snapshot::Snapshot {
-        run: orchestrator::snapshot::RunSnapshot {
-            id: run.id.clone(),
-            status: "judged".to_owned(),
-            judge_verdict: Some("winner card".to_owned()),
-            winner_lane: Some(0),
-            judge_case_fulfillment: None,
-        },
-        lanes: vec![],
-        ts: 1_732_021_000_000,
-    });
-
-    let frames = tokio::time::timeout(std::time::Duration::from_secs(5), async move {
-        let mut stream = body.into_data_stream();
-        let mut frames = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            frames.push(chunk.unwrap());
-        }
-        frames
-    })
-    .await
-    .expect("hub-driven SSE stream did not end");
-    assert!(
-        frames.len() >= 2,
-        "initial snapshot plus a wake-driven update expected"
-    );
-}
-
-/// Track C: the run gallery page shows the judge agreement chip with the
-/// operative rung, and the runs table carries a per-run agreement line.
-#[tokio::test]
-async fn agreement_renders_on_gallery_and_runs_table() {
+async fn agreement_renders_on_the_lanes_view() {
     let (app, store) = app().await;
     let run = store.create_run("brief", 3, 100).await.unwrap();
     store
@@ -1604,52 +1630,58 @@ async fn agreement_renders_on_gallery_and_runs_table() {
     let html = body_string(gallery.into_body()).await;
     assert!(
         html.contains("judge agreement 1/3 (glm-5.3-flash+images)"),
-        "gallery must render the agreement chip with the rung: {html}"
-    );
-
-    let runs = app
-        .clone()
-        .oneshot(Request::builder().uri("/runs").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    let html = body_string(runs.into_body()).await;
-    assert!(
-        html.contains("Judge agreement") && html.contains("1/3"),
-        "runs table must carry the per-run agreement line: {html}"
+        "the lanes view must render the agreement chip with the rung: {html}"
     );
 }
 
-/// Track D: /leaderboard renders the grouped table for judged runs, carries
-/// the active nav pill, uses no inline styles (strict CSP), and the nav link
-/// shows up on the other pages.
-#[tokio::test]
-async fn leaderboard_route_renders_with_nav_link() {
-    let (app, store) = app().await;
-    // Seed one judged 3-lane run: glm winner, quality 80, cost $1.00.
-    let run = store.create_run("brief", 3, 100).await.unwrap();
-    store.insert_lane(&run.id, 0, "{}").await.unwrap();
+// ---------------------------------------------------------------------------
+// Decision 7: the lane proxy — routes a browser request to the lane's
+// registered 127.0.0.1:<port> server, starting it on demand.
+// ---------------------------------------------------------------------------
+
+/// Seed one lane with a folder copy and a persisted run_command that serves
+/// the folder over HTTP (python3's stdlib server — honors neither a fixed
+/// port nor much of anything, which is the point of the /proc scan).
+async fn seed_lane_with_server(store: &Store, run_id: &str, dir: &std::path::Path) {
+    store.insert_lane(run_id, 0, "{}").await.unwrap();
     store
-        .start_impl(&run.id, 0, Some("/tmp/lane-0"), "glm-5.3-flash", 0, 0)
+        .start_impl(run_id, 0, Some(&dir.to_string_lossy()), "m", 0, 0)
         .await
         .unwrap();
+    store.update_lane_state(run_id, 0, "done").await.unwrap();
     store
-        .start_validation(&run.id, 0, "deepseek-v4.1-flash", 0, 0)
+        .append_lane_event(
+            run_id,
+            0,
+            store::now_ms(),
+            "run_command",
+            // Bind :0 explicitly: two tests may run concurrently and the
+            // default port 8000 would collide (the /proc scan exists precisely
+            // because no fixed port can be assumed).
+            "python3 -m http.server 0",
+        )
         .await
         .unwrap();
-    store
-        .finish_validation(&run.id, 0, "pass", "summary", 80.0)
+}
+
+/// A GET through the proxy is served by the lane's own dev server, discovered
+/// via the /proc port scan — no fixed port, no agent compliance.
+#[tokio::test(flavor = "multi_thread")]
+async fn lane_proxy_serves_the_lane_site_through_the_registered_port() {
+    let (app, store, lanes) = app_with_lanes().await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("index.html"), "<h1>lane site</h1>").unwrap();
+    let run = store
+        .create_run("proxy test", 1, 1_732_020_000_000)
         .await
         .unwrap();
-    store
-        .finish_run(&run.id, "judged", "Winner.", 0, Some(1.0), 200)
-        .await
-        .unwrap();
+    seed_lane_with_server(&store, &run.id, dir.path()).await;
 
     let res = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/leaderboard")
+                .uri(format!("/lane/{}/0/", run.id))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1657,39 +1689,101 @@ async fn leaderboard_route_renders_with_nav_link() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     let html = body_string(res.into_body()).await;
-    for marker in [
-        "Mean winner quality",
-        "Win-rate spread",
-        "Mean judge agreement",
-        "Self-heal recoveries",
-    ] {
-        assert!(html.contains(marker), "leaderboard table header: {html}");
-    }
-    for value in [">3<", ">1<", "$1.00", ">80<", "-"] {
-        assert!(
-            html.contains(value),
-            "leaderboard row value {value}: {html}"
-        );
-    }
-    assert!(
-        !html.contains("<style") && !html.contains(r#"style=""#),
-        "strict CSP: no inline styles on the leaderboard"
+    assert!(html.contains("lane site"), "proxied body: {html}");
+    // The server registered with the manager (scan found the :0-bound port).
+    let port = lanes
+        .status_port(&run.id, 0)
+        .await
+        .expect("the lane server registered a port");
+    assert!(port > 0);
+    // impl_url now points at the real loopback port (validator/screenshot use).
+    let lane = store.get_lane(&run.id, 0).await.unwrap().unwrap();
+    assert_eq!(
+        lane.impl_url.as_deref(),
+        Some(format!("http://127.0.0.1:{port}/").as_str())
     );
-    assert!(
-        html.contains(r#"<a href="/leaderboard""#) && html.contains(r#"aria-current="page""#),
-        "leaderboard nav pill is active on /leaderboard: {html}"
-    );
+}
 
-    // The nav link is reachable from the other pages too.
+/// The proxy starts a CULLED server on demand and the restart surfaces as a
+/// `server` lane event (never silent) — links keep working via the stable
+/// proxy path even though the port can change.
+#[tokio::test(flavor = "multi_thread")]
+async fn lane_proxy_restarts_a_culled_server_and_logs_the_event() {
+    let (app, store, lanes) = app_with_lanes().await;
+    let dir = tempfile::tempdir().unwrap();
+    let run = store
+        .create_run("restart test", 1, 1_732_020_000_000)
+        .await
+        .unwrap();
+    seed_lane_with_server(&store, &run.id, dir.path()).await;
+
     let res = app
         .clone()
-        .oneshot(Request::builder().uri("/runs").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(format!("/lane/{}/0/", run.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
-    let html = body_string(res.into_body()).await;
+    let first_port = lanes.status_port(&run.id, 0).await.unwrap();
+
+    // Kill the lane's server process tree externally (viewer walked away,
+    // machine rebooted — whatever): the registry entry goes stale.
+    kill_lane_servers(dir.path());
+
+    // The next proxy hit restarts on demand.
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/lane/{}/0/", run.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK, "restart on demand works");
+    let _second_port = lanes.status_port(&run.id, 0).await.unwrap();
     assert!(
-        html.contains(r#"<a href="/leaderboard""#),
-        "nav must link to /leaderboard: {html}"
+        lanes.status_port(&run.id, 0).await.is_some(),
+        "a fresh server is registered after the restart"
     );
+    let _ = first_port;
+    // The restart surfaced as a UI event.
+    let events = store.list_lane_events(&run.id, 0).await.unwrap();
+    let restarted = events
+        .iter()
+        .filter(|e| e.kind == "server" && e.payload.contains("RESTARTED"))
+        .count();
+    assert!(restarted >= 1, "restart must be a logged event: {events:?}");
+}
+
+/// Kill every http.server process whose cwd is `dir` (test-side scan; the
+/// manager's own kill path is exercised by the lifecycle tests).
+fn kill_lane_servers(dir: &std::path::Path) {
+    for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(cmdline) = std::fs::read_to_string(format!("/proc/{pid}/cmdline")) else {
+            continue;
+        };
+        if !cmdline.contains("http.server") {
+            continue;
+        }
+        let Ok(cwd) = std::fs::read_link(format!("/proc/{pid}/cwd")) else {
+            continue;
+        };
+        if cwd == dir {
+            let _ = std::process::Command::new("kill")
+                .arg("-9")
+                .arg(pid.to_string())
+                .output();
+        }
+    }
+    // Give the sh wrapper (and the manager's /proc liveness check) a moment.
+    std::thread::sleep(std::time::Duration::from_millis(300));
 }

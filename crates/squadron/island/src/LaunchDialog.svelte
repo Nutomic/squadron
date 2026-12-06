@@ -3,6 +3,9 @@
   // stateless preview (POST /api/preview); the dialog shows one editable card
   // per worker case. Confirm posts the edited cases to POST /runs — the only
   // persistence point. Cancel stores nothing.
+  // Decision 9: the lane-count dropdown next to the prompt input rides both
+  // requests. `auto` (undefined) keeps the planner in charge; an explicit
+  // 1–8 value locks the case count — exactly N lanes, no add/remove.
   let { csrfToken } = $props();
 
   const MAX_WORKERS = 8;
@@ -11,11 +14,13 @@
   let confirming = $state(false);
   let error = $state('');
   let brief = $state('');
+  let laneCount = $state(undefined);
   let cases = $state([]);
   let dialogEl = $state(null);
   let previewAbort = null;
 
   let atCap = $derived(cases.length >= MAX_WORKERS);
+  let locked = $derived(laneCount !== undefined && laneCount !== null);
 
   $effect(() => {
     const form = document.getElementById('launch-form');
@@ -35,6 +40,9 @@
       textarea?.focus();
       return;
     }
+    const select = document.getElementById('lane-count');
+    const raw = select?.value ?? 'auto';
+    laneCount = raw === 'auto' ? undefined : Number(raw);
     previewAbort?.abort();
     const controller = new AbortController();
     previewAbort = controller;
@@ -46,7 +54,7 @@
       const res = await fetch('/api/preview', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ brief, csrf_token: csrfToken ?? '' }),
+        body: JSON.stringify({ brief, lane_count: laneCount, csrf_token: csrfToken ?? '' }),
         signal: controller.signal
       });
       if (!res.ok) {
@@ -95,6 +103,7 @@
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           brief,
+          lane_count: laneCount,
           csrf_token: csrfToken ?? '',
           cases: cases.map((c) => ({ label: c.label, impl_prompt: c.impl_prompt }))
         })
@@ -169,8 +178,10 @@
           <p class="label-meta">Workers</p>
           <h2 class="mt-1 text-lg font-semibold tracking-tight">Review the plan</h2>
           <p class="mt-1 text-[13px] text-base-content/60">
-            Each worker is one parallel agent — it builds its own variant on an
-            isolated Sprite. Edit, delete or add workers; a judge crowns the winner.
+            Each worker is one parallel lane — it builds its own copy on this
+            machine. {locked
+              ? `Exactly ${cases.length} lane${cases.length === 1 ? '' : 's'} was requested — the count is locked.`
+              : 'Edit, delete or add workers; a judge crowns the winner.'}
           </p>
         </div>
         <span class="chip chip-no-dot chip-neutral flex-none">{cases.length}/{MAX_WORKERS}</span>
@@ -193,6 +204,7 @@
                 type="button"
                 class="btn btn-ghost btn-sm rounded-full text-base-content/50 hover:text-error"
                 aria-label="Delete worker {i + 1}"
+                disabled={locked}
                 onclick={() => removeCase(i)}
               >✕</button>
             </div>
@@ -211,7 +223,7 @@
           type="button"
           class="btn btn-ghost btn-sm rounded-full border border-base-300"
           onclick={addWorker}
-          disabled={atCap}
+          disabled={locked || atCap}
         >+ Add worker</button>
         <div class="flex-1"></div>
         <button

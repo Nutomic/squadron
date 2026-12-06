@@ -1,0 +1,36 @@
+<!-- The fragment carries its own poll attributes: after each outerHTML swap
+     htmx re-initializes the new root, so the 5s polling never stops. -->
+<div id="runs-list" class="runs-scroll" hx-get="/runs/cards" hx-trigger="load, every 5s" hx-swap="outerHTML">
+  {% if groups.is_empty() %}
+  <div class="empty-runs text-[13px] text-base-content/45 px-1">
+    No runs yet — launch one from the prompt bar above.
+  </div>
+  {% else %}
+  <div class="runs-grid">
+    {% for group in groups %}
+    <div class="chain-row">
+      {% for gen in group.generations %}
+      <div class="chain-col">
+        {% for card in gen %}
+        <a class="run-card" href="/{{ card.id }}" title="{{ card.created_full }}">
+          {% if let Some(thumb) = card.thumb_url %}
+          <img class="run-thumb" src="{{ thumb }}" alt="winner screenshot" loading="lazy">
+          {% else %}
+          <div class="run-thumb run-thumb-empty" aria-hidden="true"></div>
+          {% endif %}
+          <p class="run-brief">{{ card.brief }}</p>
+          <div class="run-meta">
+            <span class="chip {{ card.status_chip }}">{{ card.status }}</span>
+            <span class="mono-num text-base-content/70">{{ card.cost }}</span>
+            <span class="mono-num text-base-content/45">{{ card.n_lanes }} lanes</span>
+            <span class="text-[11px] text-base-content/45">{{ card.created }}</span>
+          </div>
+        </a>
+        {% endfor %}
+      </div>
+      {% endfor %}
+    </div>
+    {% endfor %}
+  </div>
+  {% endif %}
+</div>

@@ -1,24 +1,26 @@
 use askama::Template;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Json, Path, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{ConnectInfo, Json, Path, Request, State};
+use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{Html as HtmlResponse, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use chrono::{TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use store::{Lane, Run, Store};
-use tokio_stream::wrappers::ReceiverStream;
 
 use crate::csrf;
+use crate::lifecycle::LaneKey;
 use crate::ratelimit::Rejection;
 use crate::state::AppState;
 
 /// Wave C: the dialog owns the lane count — one worker per parallel agent,
 /// hard cap shared with the decomposition phase (MAX_DECOMPOSE_CASES = 8).
+/// Decision 9: the dropdown's explicit 1–8 range is bounded by the same cap.
 pub const MAX_WORKERS: usize = orchestrator::MAX_DECOMPOSE_CASES;
 /// Case prompts are DATA: a decomposed impl_prompt is the brief plus the
 /// case's angle (the boilerplate constraints ride along at execution time, see
@@ -26,13 +28,14 @@ pub const MAX_WORKERS: usize = orchestrator::MAX_DECOMPOSE_CASES;
 /// bounds the payload without rejecting realistic decompositions.
 pub const MAX_CASE_PROMPT_CHARS: usize = crate::api::MAX_BRIEF_CHARS * 4;
 const MAX_LABEL_CHARS: usize = 200;
+/// The proxy forwards request bodies up to this cap (a dev-server POST).
+const MAX_PROXY_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 pub type SharedState = Arc<AppState>;
 
-/// R2 finding 6: a run cannot change once it reaches one of these statuses, so
-/// SSE streams stop there instead of polling the database forever. `partial`
-/// (F27: some lanes validated, some failed) is terminal too — the winner among
-/// the surviving lanes is already chosen.
+/// Wave C/R2 finding 6: a run cannot change once it reaches one of these
+/// statuses. `partial` (F27: some lanes validated, some failed) is terminal
+/// too — the winner among the surviving lanes is already chosen.
 fn is_terminal_status(status: &str) -> bool {
     matches!(status, "judged" | "partial" | "failed" | "promoted")
 }
@@ -60,19 +63,38 @@ pub fn router(state: SharedState) -> Router {
             get(crate::settings::settings_page).post(crate::settings::save_settings),
         )
         .route("/settings/test", post(crate::settings::test_connection))
-        .route("/runs", get(runs_page))
-        .route("/runs/table", get(runs_table))
-        // Track D: cross-run quality leaderboard, grouped by agent count.
-        .route("/leaderboard", get(leaderboard_page))
-        // Wave C: the dialog flow replaces the direct form submit —
-        // preview is stateless, /runs (confirm) is the only persistence.
+        // Decision 9: the runs card grid (newest → oldest, chain children to
+        // the RIGHT of their parent). The home page polls this fragment every
+        // 5s (htmx polling only, decision 11 — no SSE).
+        .route("/runs/cards", get(runs_cards))
         .route("/api/preview", post(preview))
         .route("/runs", post(confirm))
-        .route("/{run_id}", get(gallery))
-        .route("/{run_id}/events", get(events))
+        // Decision 7: the lanes view (run page) — the poll doubles as the
+        // lifecycle TTL heartbeat for the run's lane servers.
+        .route("/{run_id}", get(lanes_page))
+        .route("/{run_id}/lanes", get(lanes_fragment))
         .route("/{run_id}/lane/{idx}", get(lane_detail))
         .route("/{run_id}/thumb/{idx}", get(thumb))
         .route("/{run_id}/source/{idx}", get(source))
+        // Decision 7: the lane proxy — UI links route through
+        // /lane/{run_id}/{idx}/... so they survive restarts (the port can
+        // change between starts; the path never does). The bare and
+        // trailing-slash forms are separate routes: the {*rest} wildcard
+        // needs at least one character, but the iframe/links carry the
+        // trailing slash so the lane site's OWN relative URLs resolve under
+        // the prefix.
+        .route(
+            "/lane/{run_id}/{idx}",
+            get(lane_proxy_root).post(lane_proxy_root),
+        )
+        .route(
+            "/lane/{run_id}/{idx}/",
+            get(lane_proxy_root).post(lane_proxy_root),
+        )
+        .route(
+            "/lane/{run_id}/{idx}/{*rest}",
+            get(lane_proxy_rest).post(lane_proxy_rest),
+        )
         .route("/robots.txt", get(robots_txt))
         .route("/static/{*path}", get(serve_static))
         .with_state(state)
@@ -82,6 +104,9 @@ pub fn router(state: SharedState) -> Router {
 #[template(path = "index.html")]
 pub struct IndexTemplate {
     pub briefs: Vec<Brief>,
+    /// Decision 9: the lane-count dropdown next to the prompt input —
+    /// `auto` (decomposition decides) plus explicit 1–8.
+    pub lane_counts: Vec<LaneCountOption>,
     /// Review F3 #3: double-submit CSRF token, also set as a cookie.
     pub csrf_token: String,
 }
@@ -89,6 +114,13 @@ pub struct IndexTemplate {
 pub struct Brief {
     pub text: String,
     pub short: String,
+}
+
+/// One lane-count dropdown option: `auto` first (rendered statically in the
+/// template), then the explicit 1–8 options (value + label).
+pub struct LaneCountOption {
+    pub value: usize,
+    pub label: String,
 }
 
 /// UI decision 12: first start (no `base_url` in the SQLite config) — the
@@ -108,6 +140,16 @@ async fn index(State(state): State<SharedState>) -> Response {
                 short: short.to_string(),
             })
             .collect(),
+        lane_counts: (1..=MAX_WORKERS)
+            .map(|n| LaneCountOption {
+                value: n,
+                label: if n == 1 {
+                    "1 lane".to_owned()
+                } else {
+                    format!("{n} lanes")
+                },
+            })
+            .collect(),
         csrf_token: token.clone(),
     };
     let mut res = HtmlResponse(tpl.render().unwrap_or_default()).into_response();
@@ -119,6 +161,10 @@ async fn index(State(state): State<SharedState>) -> Response {
 #[derive(Deserialize)]
 pub struct PreviewBody {
     pub brief: Option<String>,
+    /// Decision 9: the dropdown's explicit lane count (None = `auto` — the
+    /// decomposition agent decides). Validated here (shared with api.rs) and
+    /// passed to the split agent as an "exactly N lanes" constraint.
+    pub lane_count: Option<usize>,
     /// Review F3 #3: double-submit token (must match the squadron_csrf cookie).
     pub csrf_token: Option<String>,
 }
@@ -133,6 +179,10 @@ pub struct ConfirmBody {
     /// happens at confirm time.
     #[serde(default)]
     pub cases: Vec<CaseInput>,
+    /// Decision 9: the explicit lane count the run was planned for (None =
+    /// auto). When present, the submitted cases must be exactly N — the
+    /// explicit dropdown is an exact lane count, not a hint.
+    pub lane_count: Option<usize>,
     /// Squadron Lab: the web project on disk this run iterates on (absolute
     /// path to an existing folder). Every lane gets its own copy.
     pub target_dir: Option<String>,
@@ -177,28 +227,72 @@ async fn preview(
         )
             .into_response();
     }
+    // Decision 9: an explicit count is validated exactly like the JSON API
+    // validates it, then becomes the split agent's constraint.
+    if let Some(n) = body.lane_count {
+        if let Err(e) = crate::api::validate_lane_count(n) {
+            return (StatusCode::BAD_REQUEST, e).into_response();
+        }
+    }
     // The session id only feeds the gateway's x-opencode-session header
     // (F12): a fresh id per preview keeps user sessions from bleeding into
     // each other; nothing with this id is persisted.
     let preview_id = format!("preview-{}", uuid::Uuid::new_v4().simple());
-    let cases = match state.machine_llm().await {
-        Some(llm) => {
-            orchestrator::decompose_brief(&llm, &preview_id, &brief)
-                .await
-                .cases
+    let cases = match (state.machine_llm().await, body.lane_count) {
+        (Some(llm), explicit) => {
+            let outcome = orchestrator::decompose_brief(
+                &llm,
+                &preview_id,
+                &constrained_brief(&brief, explicit),
+            )
+            .await
+            .cases;
+            match explicit {
+                // "exactly N lanes": normalize the decomposition to exactly N
+                // (truncate over-production, top up from the template angles
+                // when the model under-produced).
+                Some(n) => normalize_case_count(outcome, &brief, n),
+                None => outcome,
+            }
         }
-        None => template_cases(&brief, state.config.n_lanes),
+        (None, Some(n)) => template_cases(&brief, n),
+        (None, None) => template_cases(&brief, state.config.n_lanes),
     };
     Json(json!({ "cases": cases })).into_response()
 }
 
+/// Decision 9: the brief DATA the split agent sees carries the explicit
+/// constraint ("exactly N lanes") — the decomposition prompt treats a number
+/// in the brief as a request for exactly that many lanes. `None` leaves the
+/// brief untouched (auto mode: the agent decides). Shared with the JSON API's
+/// explicit path.
+pub(crate) fn constrained_brief(brief: &str, lane_count: Option<usize>) -> String {
+    match lane_count {
+        Some(n) => format!("{brief}\n\n(exactly {n} lanes)"),
+        None => brief.to_owned(),
+    }
+}
+
+/// Force a case list to exactly `n` entries: truncate over-production, top
+/// up under-production from the deterministic template angles. Shared with
+/// the JSON API's explicit path.
+pub(crate) fn normalize_case_count(mut cases: Vec<Value>, brief: &str, n: usize) -> Vec<Value> {
+    cases.truncate(n);
+    if cases.len() < n {
+        let fill = template_cases(brief, n - cases.len());
+        cases.extend(fill);
+    }
+    cases
+}
+
 /// No machine LLM (dev/test): mirror the pipeline's deterministic fallback —
-/// template variants of the default lane count, reshaped into the dialog's
+/// template variants of the requested lane count, reshaped into the dialog's
 /// {label, impl_prompt} cases. F25: the impl_prompt carries only the brief +
 /// the variant's angle/stack/tone — NO boilerplate constraints (those are
 /// appended at execution time, never shown to the user). F32: the shared
 /// `template_case_prompt` states the prompt exactly once, then its angle.
-fn template_cases(brief: &str, n: usize) -> Vec<Value> {
+/// Shared with the JSON API's explicit path.
+pub(crate) fn template_cases(brief: &str, n: usize) -> Vec<Value> {
     prompts::template_variants(n)
         .into_iter()
         .map(|v| {
@@ -238,6 +332,24 @@ async fn confirm(
             format!("at most {MAX_WORKERS} workers per run"),
         )
             .into_response();
+    }
+    // Decision 9: an explicit count must match the submitted cases exactly —
+    // "exactly N lanes" is a contract, not a hint.
+    if let Some(n) = body.lane_count {
+        if let Err(e) = crate::api::validate_lane_count(n) {
+            return (StatusCode::BAD_REQUEST, e).into_response();
+        }
+        if body.cases.len() != n {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "lane_count {} requires exactly {n} workers, got {}",
+                    n,
+                    body.cases.len()
+                ),
+            )
+                .into_response();
+        }
     }
     let mut cases: Vec<Value> = Vec::with_capacity(body.cases.len());
     for (i, case) in body.cases.iter().enumerate() {
@@ -380,170 +492,632 @@ pub(crate) fn client_ip(headers: &HeaderMap, info: ConnectInfo<SocketAddr>) -> S
     info.0.ip().to_string()
 }
 
-#[derive(Template)]
-#[template(path = "runs.html")]
-pub struct RunsTemplate {
-    pub rows: Vec<RunRow>,
-    pub calibration: Vec<CalibRow>,
+// ---------------------------------------------------------------------------
+// Runs card grid (decision 9): newest → oldest, chain children to the RIGHT
+// of their parent — generations read left → right in scroll-snapped columns.
+// ---------------------------------------------------------------------------
+
+/// One chain generation column of one chain row.
+pub struct ChainGroup {
+    /// Index 0 = the chain root generation; every child run sits one column
+    /// further right than its parent.
+    pub generations: Vec<Vec<RunCard>>,
 }
 
-#[derive(Template)]
-#[template(path = "runs_table.html")]
-pub struct RunsTableTemplate {
-    pub rows: Vec<RunRow>,
-}
-
-pub struct RunRow {
+pub struct RunCard {
     pub id: String,
     pub brief: String,
     pub status: String,
-    /// F25: lane count column (run.n_lanes).
-    pub n_lanes: i64,
+    pub status_chip: String,
+    pub cost: String,
     pub created: String,
-    /// Full-precision timestamp kept for the hover title only.
     pub created_full: String,
-    /// Track C: judge agreement for judged runs ("3/3" reps agreeing with the
-    /// winner), empty when the run has no multi-rep data.
-    pub judge_agreement: String,
+    pub n_lanes: i64,
+    /// The winner's screenshot when the run is judged AND the capture
+    /// settled; None renders the empty-thumb placeholder.
+    pub thumb_url: Option<String>,
 }
 
-/// Track C: one validator-model calibration line for the /runs stats block.
-pub struct CalibRow {
-    pub val_model: String,
-    pub lanes: String,
-    /// Lanes that finally lost, and how many the validator flagged.
-    pub flagged_lost: String,
-    /// Lanes that finally won, and how many the validator flagged.
-    pub flagged_won: String,
-}
-
-async fn runs_page(State(state): State<SharedState>) -> HtmlResponse<String> {
-    let rows = load_rows(&state.store).await;
-    let calibration = load_calibration(&state.store).await;
-    let tpl = RunsTemplate { rows, calibration };
-    HtmlResponse(tpl.render().unwrap_or_default())
-}
-
-async fn runs_table(State(state): State<SharedState>) -> HtmlResponse<String> {
-    // Polled every 5s by htmx: rows only. Calibration lives in calibration.html
-    // on the static /runs page — including it here duplicated the block (and
-    // the duplicate-id divs each poll, multiplying it) on every swap.
-    let rows = load_rows(&state.store).await;
-    let tpl = RunsTableTemplate { rows };
-    HtmlResponse(tpl.render().unwrap_or_default())
-}
-
-/// Track D: quality-per-run leaderboard, one row per agent count
-/// (`runs.n_lanes`). Render-form strings are built here so the template stays
-/// dumb; the numeric work happens in `store::leaderboard`.
 #[derive(Template)]
-#[template(path = "leaderboard.html")]
-pub struct LeaderboardTemplate {
-    pub rows: Vec<LeaderboardRow>,
+#[template(path = "cards.html")]
+pub struct RunsCardsTemplate {
+    pub groups: Vec<ChainGroup>,
 }
 
-pub struct LeaderboardRow {
-    pub n_lanes: String,
-    pub runs: String,
-    pub mean_cost: String,
-    pub mean_quality: String,
-    pub win_rate_spread: String,
-    pub mean_agreement: String,
-    pub self_heals: String,
+/// Run status → chip class (F27: the three terminal outcomes render as
+/// distinct badges; unknown statuses fall back to neutral).
+fn run_status_chip(status: &str) -> &'static str {
+    match status {
+        "judged" => "chip-success",
+        "partial" => "chip-warning",
+        "promoted" => "chip-winner",
+        "running" => "chip-info chip-pulse",
+        "queued" => "chip-neutral chip-pulse",
+        "failed" => "chip-error",
+        _ => "chip-neutral",
+    }
 }
 
-async fn leaderboard_page(State(state): State<SharedState>) -> HtmlResponse<String> {
-    let rows = load_leaderboard(&state.store).await;
-    let tpl = LeaderboardTemplate { rows };
+/// The polled card-grid fragment (5s htmx poll on the home page).
+async fn runs_cards(State(state): State<SharedState>) -> HtmlResponse<String> {
+    let tpl = RunsCardsTemplate {
+        groups: load_chain_groups(&state.store).await,
+    };
     HtmlResponse(tpl.render().unwrap_or_default())
 }
 
-/// Track D: render-form leaderboard rows (empty on any store error — the
-/// page renders its empty state instead of failing).
-async fn load_leaderboard(store: &Store) -> Vec<LeaderboardRow> {
-    match store.leaderboard().await {
-        Ok(groups) => groups
-            .into_iter()
-            .map(|g| LeaderboardRow {
-                n_lanes: g.n_lanes.to_string(),
-                runs: g.runs.to_string(),
-                mean_cost: match g.mean_cost {
+/// Build the chain layout. Runs list newest → oldest (the store's ORDER BY);
+/// each run's generation depth = how many chain ancestors it has; runs are
+/// grouped by their chain ROOT, and each group renders as one row with one
+/// column per generation. Cycles (never produced, but agent data is data)
+/// are cut by the visited guard.
+async fn load_chain_groups(store: &Store) -> Vec<ChainGroup> {
+    let Ok(runs) = store.list_runs().await else {
+        return Vec::new();
+    };
+    let parent_of: HashMap<&str, &str> = runs
+        .iter()
+        .filter_map(|r| r.base_run_id.as_deref().map(|p| (r.id.as_str(), p)))
+        .collect();
+    let root_of = |id: &str| -> String {
+        let mut current = id;
+        let mut visited = std::collections::HashSet::new();
+        while let Some(parent) = parent_of.get(current) {
+            if !visited.insert(current.to_owned()) {
+                break;
+            }
+            current = parent;
+        }
+        current.to_owned()
+    };
+    let depth_of = |id: &str| -> usize {
+        let mut depth = 0usize;
+        let mut current = id;
+        let mut visited = std::collections::HashSet::new();
+        while let Some(parent) = parent_of.get(current) {
+            if !visited.insert(current.to_owned()) || depth > MAX_WORKERS {
+                break;
+            }
+            current = parent;
+            depth += 1;
+        }
+        depth
+    };
+
+    // Groups in "newest root first" order: the list is already sorted, so
+    // first insertion wins the position.
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: HashMap<String, Vec<(usize, &Run)>> = HashMap::new();
+    for run in &runs {
+        let root = root_of(&run.id);
+        if !groups.contains_key(&root) {
+            order.push(root.clone());
+        }
+        let depth = depth_of(&run.id);
+        groups.entry(root).or_default().push((depth, run));
+    }
+
+    let mut result = Vec::with_capacity(order.len());
+    for root in order {
+        let members = groups.remove(&root).unwrap_or_default();
+        let max_gen = members.iter().map(|(d, _)| *d).max().unwrap_or(0);
+        let mut generations: Vec<Vec<RunCard>> = (0..=max_gen).map(|_| Vec::new()).collect();
+        // `members` preserves the store's newest-first order within a group.
+        for (depth, run) in members {
+            let thumb_url = winner_thumb_url(store, run).await;
+            generations[depth.min(max_gen)].push(RunCard {
+                id: run.id.clone(),
+                brief: run.brief.clone(),
+                status: run.status.clone(),
+                status_chip: run_status_chip(&run.status).to_owned(),
+                cost: match run.total_cost_usd {
                     Some(c) => format!("${c:.2}"),
                     None => "-".to_owned(),
                 },
-                mean_quality: match g.mean_quality {
-                    Some(q) => format!("{q:.0}"),
-                    None => "-".to_owned(),
-                },
-                win_rate_spread: match g.win_rate_spread {
-                    Some(spread) => format!("{:.0}%", spread * 100.0),
-                    None => "-".to_owned(),
-                },
-                mean_agreement: match g.mean_agreement {
-                    Some(rate) => format!("{:.0}%", rate * 100.0),
-                    None => "-".to_owned(),
-                },
-                self_heals: g.self_heals.to_string(),
-            })
-            .collect(),
-        Err(_) => Vec::new(),
-    }
-}
-
-async fn load_rows(store: &Store) -> Vec<RunRow> {
-    match store.list_runs().await {
-        Ok(mut runs) => {
-            // The subtitle promises "newest first" — enforce it here.
-            runs.sort_by_key(|a| std::cmp::Reverse(a.created_at));
-            // F39: agreement data lives on the run row's per-rep verdicts
-            // JSON; one batched query replaces the per-line
-            // get_run_judge_verdicts read (N+1 on /runs and its 5s poll).
-            let verdicts_by_run = store.judge_verdicts_by_run().await.unwrap_or_default();
-            let now_ms = Utc::now().timestamp_millis();
-            let mut rows = Vec::with_capacity(runs.len());
-            for r in runs {
-                let judge_agreement = if r.winner_lane.is_some() {
-                    match verdicts_by_run.get(&r.id) {
-                        Some(json) => store::judge_agreement_label(json, r.winner_lane),
-                        None => String::new(),
-                    }
-                } else {
-                    String::new()
-                };
-                rows.push(RunRow {
-                    id: r.id,
-                    // F25: the id column is gone; the brief column got the
-                    // freed space and clamps to two lines in the template.
-                    brief: r.brief,
-                    status: r.status,
-                    n_lanes: r.n_lanes,
-                    created: fmt_relative(r.created_at, now_ms),
-                    created_full: fmt_utc(r.created_at),
-                    judge_agreement,
-                });
-            }
-            rows
+                created: fmt_relative(run.created_at, Utc::now().timestamp_millis()),
+                created_full: fmt_utc(run.created_at),
+                n_lanes: run.n_lanes,
+                thumb_url,
+            });
         }
-        Err(_) => Vec::new(),
+        result.push(ChainGroup { generations });
+    }
+    result
+}
+
+/// The winner lane's screenshot link when its capture settled (`done`).
+async fn winner_thumb_url(store: &Store, run: &Run) -> Option<String> {
+    let winner = run.winner_lane?;
+    let lane = store.get_lane(&run.id, winner).await.ok().flatten()?;
+    if lane.screenshot_state.as_deref() != Some("done") {
+        return None;
+    }
+    lane.screenshot_path?;
+    Some(format!("/{}/thumb/{winner}", run.id))
+}
+
+// ---------------------------------------------------------------------------
+// Lanes view (decision 7): the run page. The 5s htmx poll doubles as the
+// lane-server TTL heartbeat; opening the view lazily starts the lane servers.
+// ---------------------------------------------------------------------------
+
+#[derive(Template)]
+#[template(path = "lanes_page.html")]
+pub struct LanesPageTemplate {
+    pub run_id: String,
+    pub brief: String,
+    pub status: String,
+    pub status_chip: String,
+    pub judge_verdict: Option<String>,
+    /// Track C: judge agreement label for judged runs; empty otherwise.
+    pub judge_agreement: String,
+    pub lanes_url: String,
+}
+
+#[derive(Template)]
+#[template(path = "lanes.html")]
+pub struct LanesTemplate {
+    pub status: String,
+    /// The fragment's own poll target: after the outerHTML swap the new root
+    /// re-carries the polling attributes, so the 5s heartbeat never stops.
+    pub lanes_url: String,
+    pub lanes: Vec<LaneCardView>,
+}
+
+pub struct LaneCardView {
+    pub idx: i64,
+    pub label: String,
+    pub state: String,
+    pub state_chip: String,
+    pub model: String,
+    pub cost: String,
+    pub val_verdict: Option<String>,
+    pub val_quality: Option<String>,
+    pub val_summary: String,
+    pub thumb_url: Option<String>,
+    /// The raw screenshot state for the empty-thumb placeholder text.
+    pub thumb_state: String,
+    /// The proxy URL for the lane's live site (decision 7): only when the
+    /// lane has a folder copy on disk — the proxy path survives restarts.
+    pub live_url: Option<String>,
+    /// The registered port while the lane's server is running (lifecycle
+    /// manager state; None = stopped — it restarts on demand).
+    pub server_port: Option<u16>,
+    /// The newest `server` lifecycle event for this lane (restarts surface
+    /// as UI events, never silent).
+    pub server_note: Option<String>,
+    pub error: Option<String>,
+    pub is_winner: bool,
+    pub detail_url: String,
+    pub source_url: String,
+}
+
+/// Lane state → chip class for the lanes cards.
+pub(crate) fn lane_state_chip(state: &str) -> &'static str {
+    match state {
+        "validated" | "done" => "chip-success",
+        "failed" => "chip-error",
+        "running" => "chip-info chip-pulse",
+        "queued" | "creating" => "chip-neutral chip-pulse",
+        _ => "chip-neutral",
     }
 }
 
-/// Track C: validator calibration aggregates for the /runs stats block
-/// (empty on any store error — the table renders without the block).
-async fn load_calibration(store: &Store) -> Vec<CalibRow> {
-    match store.validator_calibration().await {
-        Ok(rows) => rows
-            .into_iter()
-            .map(|c| CalibRow {
-                val_model: c.val_model,
-                lanes: c.lanes.to_string(),
-                flagged_lost: format!("{}/{}", c.flagged_lost, c.lost),
-                flagged_won: format!("{}/{}", c.flagged_won, c.won),
-            })
-            .collect(),
-        Err(_) => Vec::new(),
+/// The run page (lanes view). Opening the view is one of the lazy-start
+/// triggers (decision 7): the lane servers of this run begin starting in the
+/// background, and the polled fragment keeps them alive.
+async fn lanes_page(State(state): State<SharedState>, Path(run_id): Path<String>) -> Response {
+    if !valid_id(&run_id) {
+        return not_found();
     }
+    let Some(run) = get_run(&state, &run_id).await else {
+        return not_found();
+    };
+    lazy_start_lane_servers(&state, &run).await;
+    // R2 finding 2: viewing the lanes view enqueues pending renders so the
+    // polled cards fill in without visiting each lane page first; a terminal
+    // run re-adopts failed/pending screenshot lanes (bounded, cooldown).
+    if let Ok(lanes) = state.store.list_lanes(&run.id).await {
+        for lane in &lanes {
+            adopt_screenshot_render(&state, &run, lane);
+        }
+    }
+    let judge_agreement = match state.store.get_run_judge_verdicts(&run.id).await {
+        Ok(Some(json)) => {
+            let (label, rung) = store::judge_agreement_parts(&json, run.winner_lane);
+            match rung {
+                Some(rung) => format!("{label} ({rung})"),
+                None => label,
+            }
+        }
+        _ => String::new(),
+    };
+    let tpl = LanesPageTemplate {
+        run_id: run.id.clone(),
+        brief: run.brief.clone(),
+        status: run.status.clone(),
+        status_chip: run_status_chip(&run.status).to_owned(),
+        judge_verdict: run.judge_verdict.clone(),
+        judge_agreement,
+        lanes_url: format!("/{}/lanes", run.id),
+    };
+    HtmlResponse(tpl.render().unwrap_or_default()).into_response()
 }
+
+/// The polled lanes fragment — the lifecycle TTL heartbeat: every poll
+/// refreshes the run's server TTLs, lazily starts missing servers, and keeps
+/// the screenshot adoption alive (same contract the old island/SSE path had).
+async fn lanes_fragment(State(state): State<SharedState>, Path(run_id): Path<String>) -> Response {
+    if !valid_id(&run_id) {
+        return not_found();
+    }
+    let Some(run) = get_run(&state, &run_id).await else {
+        return not_found();
+    };
+    // Decision 7: the lanes-page poll IS the TTL heartbeat.
+    state.lanes.refresh_run(&run.id).await;
+    lazy_start_lane_servers(&state, &run).await;
+    if let Ok(lanes) = state.store.list_lanes(&run.id).await {
+        for lane in &lanes {
+            adopt_screenshot_render(&state, &run, lane);
+        }
+    }
+    let lanes = build_lane_cards(&state, &run).await;
+    let tpl = LanesTemplate {
+        status: run.status.clone(),
+        lanes_url: format!("/{}/lanes", run.id),
+        lanes,
+    };
+    HtmlResponse(tpl.render().unwrap_or_default()).into_response()
+}
+
+/// Lazy start trigger: background-start every lane of the run that plausibly
+/// has a dev server (folder copy + a persisted run_command — i.e. its
+/// implementer finished). Never blocks the response.
+async fn lazy_start_lane_servers(state: &AppState, run: &Run) {
+    let manager = Arc::clone(&state.lanes);
+    let store = state.store.clone();
+    let run_id = run.id.clone();
+    tokio::spawn(async move {
+        manager.ensure_run_lazy(&store, &run_id).await;
+    });
+}
+
+/// One lanes-fragment card row per lane.
+async fn build_lane_cards(state: &AppState, run: &Run) -> Vec<LaneCardView> {
+    let Ok(lanes) = state.store.list_lanes(&run.id).await else {
+        return Vec::new();
+    };
+    let mut cards = Vec::with_capacity(lanes.len());
+    for lane in &lanes {
+        let has_copy = lane
+            .local_path
+            .as_deref()
+            .map(|p| !p.trim().is_empty())
+            .unwrap_or(false);
+        let live_url = if has_copy {
+            Some(format!("/lane/{}/{}/", run.id, lane.idx))
+        } else {
+            lane.impl_url.clone()
+        };
+        let label = lane_card_label(lane, lane.idx);
+        let server_note = state
+            .store
+            .latest_lane_event_of_kind(&run.id, lane.idx, "server")
+            .await
+            .ok()
+            .flatten()
+            .map(|e| e.payload);
+        let server_port = state.lanes.status_port(&run.id, lane.idx).await;
+        let val_quality = lane.val_quality.map(|q| format!("{q:.2}"));
+        cards.push(LaneCardView {
+            idx: lane.idx,
+            label,
+            state: lane.state.clone(),
+            state_chip: lane_state_chip(&lane.state).to_owned(),
+            model: lane.impl_model.clone().unwrap_or_default(),
+            cost: fmt_cost(lane.cost_usd),
+            val_verdict: lane.val_verdict.clone(),
+            val_quality,
+            // Bounded excerpt (untrusted DATA rule): the card shows a short
+            // summary line; the full report lives on the lane detail page.
+            val_summary: one_line_clamped(lane.val_summary.as_deref(), 180),
+            thumb_url: thumb_url_for(lane),
+            thumb_state: lane
+                .screenshot_state
+                .clone()
+                .unwrap_or_else(|| "missing".to_owned()),
+            live_url,
+            server_port,
+            server_note,
+            error: lane.error.clone(),
+            is_winner: run.winner_lane == Some(lane.idx),
+            detail_url: format!("/{}/lane/{}", run.id, lane.idx),
+            source_url: format!("/{}/source/{}", run.id, lane.idx),
+        });
+    }
+    cards
+}
+
+/// The lane's user-visible label: the case label (or angle) from the
+/// persisted variant when present, else "lane N".
+fn lane_card_label(lane: &Lane, idx: i64) -> String {
+    serde_json::from_str::<Value>(&lane.variant_json)
+        .ok()
+        .and_then(|v| {
+            v.get("label")
+                .or_else(|| v.get("angle"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| format!("lane {idx}"))
+}
+
+/// Bounded, single-line excerpt for a card: control chars flattened, length
+/// capped (untrusted DATA rendered as a one-liner).
+fn one_line_clamped(text: Option<&str>, cap: usize) -> String {
+    text.unwrap_or_default()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(cap)
+        .collect()
+}
+
+fn thumb_url_for(lane: &Lane) -> Option<String> {
+    if lane.screenshot_state.as_deref() != Some("done") {
+        return None;
+    }
+    lane.screenshot_path.as_ref()?;
+    Some(format!("/{}/thumb/{}", lane.run_id, lane.idx))
+}
+
+// ---------------------------------------------------------------------------
+// Lane proxy (decision 7): /lane/{run_id}/{idx}/... forwards to the lane's
+// registered 127.0.0.1:<port> server, starting it on demand. The prefix path
+// is stable across restarts; HTML/CSS asset paths are rewritten so in-page
+// links keep working through the proxy.
+// ---------------------------------------------------------------------------
+
+fn proxy_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_default()
+    })
+}
+
+/// Hop-by-hop and layer-terminating headers that must not travel.
+const SKIP_HEADERS: [&str; 9] = [
+    "host",
+    "connection",
+    "keep-alive",
+    "transfer-encoding",
+    "upgrade",
+    "te",
+    "trailer",
+    "accept-encoding",
+    "content-length",
+];
+
+async fn lane_proxy_root(
+    State(state): State<SharedState>,
+    Path((run_id, idx)): Path<(String, i64)>,
+    req: Request,
+) -> Response {
+    lane_proxy(state, run_id, idx, String::new(), req).await
+}
+
+async fn lane_proxy_rest(
+    State(state): State<SharedState>,
+    Path((run_id, idx, rest)): Path<(String, i64, String)>,
+    req: Request,
+) -> Response {
+    lane_proxy(state, run_id, idx, rest, req).await
+}
+
+async fn lane_proxy(
+    state: SharedState,
+    run_id: String,
+    idx: i64,
+    rest: String,
+    req: Request,
+) -> Response {
+    if !valid_id(&run_id) {
+        return not_found();
+    }
+    let Some(lane) = state.store.get_lane(&run_id, idx).await.ok().flatten() else {
+        return not_found();
+    };
+    if lane
+        .local_path
+        .as_deref()
+        .map(|p| p.trim().is_empty())
+        .unwrap_or(true)
+    {
+        return (StatusCode::NOT_FOUND, "lane has no folder copy").into_response();
+    }
+    // The proxy hit is a lifecycle trigger: ensure (start/restart) + TTL
+    // refresh in one call.
+    let port = match state
+        .lanes
+        .ensure_running(
+            &state.store,
+            &LaneKey {
+                run_id: run_id.clone(),
+                idx,
+            },
+        )
+        .await
+    {
+        Some(port) => port,
+        None => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "lane server is starting or failed to start — retry in a few seconds",
+            )
+                .into_response()
+        }
+    };
+    if req
+        .headers()
+        .get(header::CONNECTION)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_ascii_lowercase().contains("upgrade"))
+        .unwrap_or(false)
+    {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            "websocket proxying is not supported",
+        )
+            .into_response();
+    }
+
+    let path = if rest.is_empty() {
+        String::new()
+    } else if rest.starts_with('/') {
+        rest
+    } else {
+        format!("/{rest}")
+    };
+    let target = match req.uri().query() {
+        Some(q) => format!("http://127.0.0.1:{port}{path}?{q}"),
+        None => format!("http://127.0.0.1:{port}{path}"),
+    };
+
+    let method = Method::from_bytes(req.method().as_str().as_bytes()).unwrap_or(Method::GET);
+    let mut forward = proxy_http_client().request(method, &target);
+    for (name, value) in req.headers() {
+        let name = name.as_str().to_ascii_lowercase();
+        if SKIP_HEADERS.contains(&name.as_str()) {
+            continue;
+        }
+        if let (Ok(n), Ok(v)) = (
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+            reqwest::header::HeaderValue::from_bytes(value.as_bytes()),
+        ) {
+            forward = forward.header(n, v);
+        }
+    }
+    let body = match axum::body::to_bytes(req.into_body(), MAX_PROXY_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "proxy body exceeds the 2 MiB cap",
+            )
+                .into_response()
+        }
+    };
+    if !body.is_empty() {
+        forward = forward.body(body.to_vec());
+    }
+
+    let upstream = match forward.send().await {
+        Ok(res) => res,
+        Err(_) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                "the lane server did not answer — it may be restarting",
+            )
+                .into_response()
+        }
+    };
+
+    let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::OK);
+    let content_type = upstream
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let mut response_headers: Vec<(String, String)> = upstream
+        .headers()
+        .iter()
+        .filter(|(name, _)| {
+            let n = name.as_str().to_ascii_lowercase();
+            !SKIP_HEADERS.contains(&n.as_str())
+                && n != "content-security-policy"
+                && n != "strict-transport-security"
+        })
+        .map(|(n, v)| {
+            (
+                n.as_str().to_owned(),
+                v.to_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    // A same-port redirect target keeps working only if it is rewritten back
+    // to the proxy prefix (links must survive restarts).
+    if status.is_redirection() {
+        if let Some(location) = upstream.headers().get(header::LOCATION) {
+            let raw = location.to_str().unwrap_or_default();
+            if let Some(stripped) = raw.strip_prefix(&format!("http://127.0.0.1:{port}")) {
+                response_headers.retain(|(n, _)| n != "location");
+                response_headers.push((
+                    "location".to_owned(),
+                    format!("/lane/{run_id}/{idx}{stripped}"),
+                ));
+            }
+        }
+    }
+    let bytes = upstream.bytes().await.unwrap_or_default();
+    let mut res = if content_type.starts_with("text/html") {
+        let rewritten = rewrite_html(
+            &String::from_utf8_lossy(&bytes),
+            &format!("/lane/{}/{idx}", run_id),
+        );
+        Response::new(Body::from(rewritten.into_bytes()))
+    } else if content_type.starts_with("text/css") {
+        let rewritten = rewrite_css(
+            &String::from_utf8_lossy(&bytes),
+            &format!("/lane/{}/{idx}", run_id),
+        );
+        Response::new(Body::from(rewritten.into_bytes()))
+    } else {
+        Response::new(Body::from(bytes))
+    };
+    if let Ok(status_header) = header::HeaderValue::from_str(&content_type) {
+        res.headers_mut()
+            .insert(header::CONTENT_TYPE, status_header);
+    }
+    for (name, value) in response_headers {
+        if let (Ok(n), Ok(v)) = (
+            header::HeaderName::from_bytes(name.as_bytes()),
+            header::HeaderValue::from_str(&value),
+        ) {
+            res.headers_mut().insert(n, v);
+        }
+    }
+    res
+}
+
+/// Rewrite absolute-path asset/link attributes in proxied HTML so the page's
+/// own links keep resolving through the stable proxy prefix.
+fn rewrite_html(html: &str, prefix: &str) -> String {
+    let mut out = html.to_owned();
+    for attr in ["href", "src", "action", "poster"] {
+        for quote in ['"', '\''] {
+            out = out.replace(
+                &format!("{attr}={quote}/"),
+                &format!("{attr}={quote}{prefix}/"),
+            );
+        }
+    }
+    out
+}
+
+/// Same for CSS `url(/...)` references.
+fn rewrite_css(css: &str, prefix: &str) -> String {
+    css.replace("url(/", &format!("url({prefix}/"))
+        .replace("url('/", &format!("url('{prefix}/"))
+        .replace("url(\"/", &format!("url(\"{prefix}/"))
+}
+
+// ---------------------------------------------------------------------------
 
 #[derive(Template)]
 #[template(path = "lane.html")]
@@ -553,6 +1127,9 @@ pub struct LaneTemplate {
     pub state: String,
     pub model: String,
     pub impl_url: Option<String>,
+    /// Decision 7: the stable proxy URL for the lane's live site (survives
+    /// restarts); the iframe/link uses it over the raw loopback URL.
+    pub proxy_url: Option<String>,
     pub build: String,
     pub cost: String,
     pub val_verdict: Option<String>,
@@ -574,6 +1151,9 @@ pub struct LaneCommon {
     pub state: String,
     pub model: String,
     pub impl_url: Option<String>,
+    /// Whether the lane has a folder copy (the proxy is available then).
+    pub has_local: bool,
+    pub run_id: String,
     pub build: String,
     pub cost: String,
     pub val_verdict: Option<String>,
@@ -589,6 +1169,12 @@ impl LaneCommon {
             state: lane.state.clone(),
             model: lane.impl_model.clone().unwrap_or_default(),
             impl_url: lane.impl_url.clone(),
+            has_local: lane
+                .local_path
+                .as_deref()
+                .map(|p| !p.trim().is_empty())
+                .unwrap_or(false),
+            run_id: lane.run_id.clone(),
             build: build_time(lane),
             cost: fmt_cost(lane.cost_usd),
             val_verdict: lane.val_verdict.clone(),
@@ -604,6 +1190,8 @@ impl LaneCommon {
             state: view.state.clone(),
             model: view.model.clone().unwrap_or_default(),
             impl_url: view.impl_url.clone(),
+            has_local: false,
+            run_id: String::new(),
             build: view
                 .build_ms
                 .map(fmt_build_ms)
@@ -613,6 +1201,17 @@ impl LaneCommon {
             console_tail: view.console_tail.clone().unwrap_or_default(),
             error: None,
             screenshot_state: view.screenshot_state.clone().unwrap_or_default(),
+        }
+    }
+
+    /// The stable proxy path when the lane has a folder copy; fixture lanes
+    /// (no copy) fall back to their raw impl_url. The trailing slash matters:
+    /// the lane site's OWN relative URLs must resolve under the prefix.
+    pub fn live_url(&self) -> Option<String> {
+        if self.has_local {
+            Some(format!("/lane/{}/{}/", self.run_id, self.idx))
+        } else {
+            self.impl_url.clone()
         }
     }
 }
@@ -625,6 +1224,7 @@ impl LaneTemplate {
             state: c.state.clone(),
             model: c.model.clone(),
             impl_url: c.impl_url.clone(),
+            proxy_url: c.live_url(),
             build: c.build.clone(),
             cost: c.cost.clone(),
             val_verdict: c.val_verdict.clone(),
@@ -659,23 +1259,6 @@ fn validator_report_view(lane: &store::Lane) -> (Vec<String>, Vec<String>, Vec<S
         .and_then(prompts::parse_validator_report)
         .map(|out| (out.features, out.bugs, out.security))
         .unwrap_or_default()
-}
-
-#[derive(Template)]
-#[template(path = "gallery.html")]
-pub struct GalleryTemplate {
-    pub run_id: String,
-    /// F25: the FULL user prompt, shown prominently at the top of the page.
-    pub brief: String,
-    pub events_url: String,
-    pub snapshot_url: String,
-    pub status: String,
-    /// Track C: judge agreement label ("3/3 (rung)") for judged runs; empty
-    /// when the run has no multi-rep verdict data.
-    pub judge_agreement: String,
-    /// Review F3 #3: CSRF token (also set as a cookie on this GET) for the
-    /// island's launch dialog.
-    pub csrf_token: String,
 }
 
 /// Review F15 #13: minimal robots policy; the static file wins when present,
@@ -729,245 +1312,6 @@ async fn serve_static(State(state): State<SharedState>, Path(path): Path<String>
     }
 }
 
-async fn gallery(State(state): State<SharedState>, Path(run_id): Path<String>) -> Response {
-    // R2-3#3: gallery now gates the run id like every other {run_id} route.
-    if !valid_id(&run_id) {
-        return not_found();
-    }
-    let Some(run) = get_run(&state, &run_id).await else {
-        return not_found();
-    };
-    // R2 finding 2: viewing the gallery enqueues pending renders so gallery
-    // cards fill in without visiting each lane page first. A TERMINAL run
-    // additionally re-adopts failed/pending screenshot lanes through the
-    // bounded requeue (R2 backlog: screenshot failed-state re-adoption) — see
-    // `adopt_screenshot_render`.
-    if let Ok(lanes) = state.store.list_lanes(&run.id).await {
-        for lane in &lanes {
-            adopt_screenshot_render(&state, &run, lane);
-        }
-    }
-    let token = csrf::new_token();
-    // Track C: judge agreement over the per-rep verdicts (empty when the run
-    // predates multi-rep judging or no rep gated). The gallery line carries
-    // the operative verdict's ladder rung: reps on other rungs were a
-    // different judge and don't count toward the rate.
-    let judge_agreement = match state.store.get_run_judge_verdicts(&run.id).await {
-        Ok(Some(json)) => {
-            let (label, rung) = store::judge_agreement_parts(&json, run.winner_lane);
-            match rung {
-                Some(rung) => format!("{label} ({rung})"),
-                None => label,
-            }
-        }
-        _ => String::new(),
-    };
-    let tpl = GalleryTemplate {
-        run_id: run.id.clone(),
-        brief: run.brief.clone(),
-        events_url: format!("/{}/events", run.id),
-        snapshot_url: format!("/api/runs/{}", run.id),
-        status: run.status.clone(),
-        judge_agreement,
-        csrf_token: token.clone(),
-    };
-    let mut res = HtmlResponse(tpl.render().unwrap_or_default()).into_response();
-    let (name, value) = csrf::set_cookie_header(&token);
-    res.headers_mut().insert(name, value);
-    res
-}
-
-async fn events(State(state): State<SharedState>, Path(run_id): Path<String>) -> Response {
-    if !valid_id(&run_id) {
-        return not_found();
-    }
-    let store = state.store.clone();
-    let screenshots = state.screenshots.clone();
-    let first = match crate::snapshot::build_snapshot(&store, &run_id).await {
-        Some(s) => s,
-        None => return not_found(),
-    };
-    let mut hub_rx = state.get_hub(&run_id).await.map(|h| h.subscribe());
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(4);
-    tokio::spawn(async move {
-        let mut last = String::new();
-        let mut last_hb = std::time::Instant::now();
-        // R2 finding 6: hub payloads are the wake signal (event-driven, no
-        // per-second DB polling); the wire format stays the full UI snapshot,
-        // rebuilt once per wake. Without a hub, fall back to the single
-        // initial DB snapshot and only re-check on the slow heartbeat.
-        if send_snapshot(&tx, &mut last, &first).await {
-            return;
-        }
-        // A run that is already terminal at connect time gets exactly one
-        // snapshot and the stream ends.
-        if is_terminal_status(&first.run.status) {
-            screenshots.evict_terminal(&run_id).await;
-            return;
-        }
-        loop {
-            let mut hub_closed = false;
-            let mut hub_terminal = false;
-            let mut hub_payload: Option<crate::snapshot::Snapshot> = None;
-            match hub_rx.as_mut() {
-                Some(hub_rx) => {
-                    tokio::select! {
-                        msg = hub_rx.recv() => match msg {
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                                hub_closed = true;
-                            }
-                            Err(_) => {}
-                            Ok(payload) => {
-                                hub_terminal = is_terminal_status(&payload.run.status);
-                                hub_payload = Some(payload);
-                            }
-                        },
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {}
-                    }
-                }
-                None => tokio::time::sleep(std::time::Duration::from_secs(15)).await,
-            }
-            if hub_closed {
-                hub_rx = None;
-            }
-            // R2-4 unification: the hub payload is the live source; the DB
-            // rebuild below is only the late-subscriber fallback.
-            let snap = match hub_payload {
-                Some(p) => p,
-                None => match crate::snapshot::build_snapshot(&store, &run_id).await {
-                    Some(s) => s,
-                    None => break,
-                },
-            };
-            if send_snapshot(&tx, &mut last, &snap).await {
-                break;
-            }
-            if last_hb.elapsed() >= std::time::Duration::from_secs(15) {
-                last_hb = std::time::Instant::now();
-                if tx
-                    .send(Ok(axum::body::Bytes::from_static(b": hb\n\n")))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            // Terminal (from the hub payload or the fresh snapshot): send the
-            // final state, evict cached screenshot entries for the run, stop.
-            if hub_terminal || is_terminal_status(&snap.run.status) {
-                screenshots.evict_terminal(&run_id).await;
-                break;
-            }
-        }
-    });
-    crate::fixture::sse_response(ReceiverStream::new(rx))
-}
-
-/// Send one snapshot frame; true when the receiver is gone.
-async fn send_snapshot(
-    tx: &tokio::sync::mpsc::Sender<Result<axum::body::Bytes, std::io::Error>>,
-    last: &mut String,
-    snap: &crate::snapshot::Snapshot,
-) -> bool {
-    match serde_json::to_string(snap) {
-        Ok(json) if json != *last => {
-            *last = json.clone();
-            let frame = format!("data: {json}\n\n");
-            tx.send(Ok(frame.into())).await.is_err()
-        }
-        _ => false,
-    }
-}
-
-/// R2 finding 2: enqueue a lazy screenshot render for a lane whose render has
-/// not started (or queued) yet, without blocking the response.
-fn enqueue_pending_render(queue: &orchestrator::ScreenshotQueue, run_id: &str, lane: &Lane) {
-    let Some(url) = lane.impl_url.clone() else {
-        return;
-    };
-    let current = lane.screenshot_state.clone().unwrap_or_default();
-    if current.is_empty() || current == "pending" || current == "queued" {
-        let queue = queue.clone();
-        let rid = run_id.to_owned();
-        let idx = lane.idx;
-        tokio::spawn(async move {
-            queue.request(&rid, idx, &url).await;
-        });
-    }
-}
-
-/// R2 backlog (screenshot failed-state re-adoption): on a TERMINAL run a lane
-/// screenshot that is still `pending` (never attempted — the queue drained at
-/// terminal time, or the judge-time 200 gate skipped it) or `failed`
-/// (attempted and settled without a frame) never resolves: `request` adopts a
-/// persisted terminal state and would return it forever. Viewing the run
-/// re-adopts both through ONE bounded re-render attempt — the capture gate
-/// decides live/dead, and a still-dead lane settles back to
-/// `failed` with no frame. The guard is the requeue-cooldown shape: at most
-/// one re-adoption per lane per hour, persisted as a `screenshot_requeue`
-/// lane event so it survives restarts — a permanently-dead lane must not
-/// re-render on every view.
-const SCREENSHOT_REQUEUE_COOLDOWN_MS: i64 = 60 * 60 * 1000;
-const EVENT_SCREENSHOT_REQUEUE: &str = "screenshot_requeue";
-
-/// One lane on one page view: pick the lazy screenshot path. A live run keeps
-/// the fresh-attempt adoption (`enqueue_pending_render` — never-started
-/// renders only); a terminal run re-adopts every not-done screenshot state
-/// through the bounded, cooldown-gated requeue.
-fn adopt_screenshot_render(state: &AppState, run: &Run, lane: &Lane) {
-    if is_terminal_status(&run.status) {
-        requeue_terminal_screenshot(&state.store, &state.screenshots, &run.id, lane);
-        return;
-    }
-    enqueue_pending_render(&state.screenshots, &run.id, lane);
-}
-
-/// Spawn the bounded terminal-run re-adoption for one lane (never blocks the
-/// page render). `done` needs nothing; `queued`/`rendering` on a terminal run
-/// are stale leftovers (e.g. a restart mid-render) — exactly what requeue
-/// re-sends; an attempt genuinely still in flight is deduped by the queue's
-/// in-memory map.
-fn requeue_terminal_screenshot(
-    store: &Store,
-    queue: &orchestrator::ScreenshotQueue,
-    run_id: &str,
-    lane: &Lane,
-) {
-    let Some(url) = lane.impl_url.clone() else {
-        return;
-    };
-    if lane.screenshot_state.as_deref() == Some("done") {
-        return;
-    }
-    let store = store.clone();
-    let queue = queue.clone();
-    let rid = run_id.to_owned();
-    let idx = lane.idx;
-    tokio::spawn(async move {
-        // Bounded retry guard: the newest screenshot_requeue event timestamps
-        // the last re-adoption; inside the cooldown window the view is a no-op.
-        if let Ok(Some(event)) = store
-            .latest_lane_event_of_kind(&rid, idx, EVENT_SCREENSHOT_REQUEUE)
-            .await
-        {
-            if store::now_ms() - event.ts < SCREENSHOT_REQUEUE_COOLDOWN_MS {
-                return;
-            }
-        }
-        let _ = store
-            .append_lane_event(
-                &rid,
-                idx,
-                store::now_ms(),
-                EVENT_SCREENSHOT_REQUEUE,
-                "terminal-run view re-adopted the screenshot render (bounded: at most one \
-                 requeue per lane per hour; the capture gate settles it done or failed)",
-            )
-            .await;
-        queue.requeue(&rid, idx, &url).await;
-    });
-}
-
 async fn lane_detail(
     State(state): State<SharedState>,
     Path((run_id, idx)): Path<(String, i64)>,
@@ -981,6 +1325,10 @@ async fn lane_detail(
     let Some(lane) = state.store.get_lane(&run_id, idx).await.ok().flatten() else {
         return not_found();
     };
+    // Opening a lane detail is also a lazy-start trigger (decision 7): the
+    // proxy iframe works on the next load even when the server was culled.
+    lazy_start_lane_servers(&state, &run).await;
+    state.lanes.refresh_run(&run.id).await;
     let common = LaneCommon::from_store(&lane);
     let mut lane_tpl = LaneTemplate::from_common(run.id.as_str(), &common);
     let (val_features, val_bugs, val_security) = validator_report_view(&lane);
@@ -1086,9 +1434,9 @@ pub(crate) fn valid_brief_len(brief: &str) -> bool {
     brief.chars().count() <= crate::api::MAX_BRIEF_CHARS
 }
 
-/// Relative age for the runs table ("2h ago"); falls back to a short date
+/// Relative age for the runs cards ("2h ago"); falls back to a short date
 /// (no milliseconds) once the run is older than a week.
-fn fmt_relative(ms: i64, now_ms: i64) -> String {
+pub fn fmt_relative(ms: i64, now_ms: i64) -> String {
     let diff = (now_ms - ms).max(0);
     let mins = diff / 60_000;
     if mins < 1 {
@@ -1118,7 +1466,7 @@ fn build_time(lane: &Lane) -> String {
     }
 }
 
-fn fmt_cost(cost: Option<f64>) -> String {
+pub(crate) fn fmt_cost(cost: Option<f64>) -> String {
     match cost {
         Some(c) => format!("${c:.2}"),
         None => "-".to_owned(),
@@ -1141,6 +1489,95 @@ fn not_found() -> Response {
 #[derive(Template)]
 #[template(path = "404.html")]
 struct NotFoundTemplate;
+
+/// R2 finding 2: enqueue a lazy screenshot render for a lane whose render has
+/// not started (or queued) yet, without blocking the response.
+fn enqueue_pending_render(queue: &orchestrator::ScreenshotQueue, run_id: &str, lane: &Lane) {
+    let Some(url) = lane.impl_url.clone() else {
+        return;
+    };
+    let current = lane.screenshot_state.clone().unwrap_or_default();
+    if current.is_empty() || current == "pending" || current == "queued" {
+        let queue = queue.clone();
+        let rid = run_id.to_owned();
+        let idx = lane.idx;
+        tokio::spawn(async move {
+            queue.request(&rid, idx, &url).await;
+        });
+    }
+}
+
+/// R2 backlog (screenshot failed-state re-adoption): on a TERMINAL run a lane
+/// screenshot that is still `pending` (never attempted — the queue drained at
+/// terminal time, or the judge-time 200 gate skipped it) or `failed`
+/// (attempted and settled without a frame) never resolves: `request` adopts a
+/// persisted terminal state and would return it forever. Viewing the run
+/// re-adopts both through ONE bounded re-render attempt — the capture gate
+/// decides live/dead, and a still-dead lane settles back to
+/// `failed` with no frame. The guard is the requeue-cooldown shape: at most
+/// one re-adoption per lane per hour, persisted as a `screenshot_requeue`
+/// lane event so it survives restarts — a permanently-dead lane must not
+/// re-render on every view.
+const SCREENSHOT_REQUEUE_COOLDOWN_MS: i64 = 60 * 60 * 1000;
+const EVENT_SCREENSHOT_REQUEUE: &str = "screenshot_requeue";
+
+/// One lane on one page view: pick the lazy screenshot path. A live run keeps
+/// the fresh-attempt adoption (`enqueue_pending_render` — never-started
+/// renders only); a terminal run re-adopts every not-done screenshot state
+/// through the bounded, cooldown-gated requeue.
+fn adopt_screenshot_render(state: &AppState, run: &Run, lane: &Lane) {
+    if is_terminal_status(&run.status) {
+        requeue_terminal_screenshot(&state.store, &state.screenshots, &run.id, lane);
+        return;
+    }
+    enqueue_pending_render(&state.screenshots, &run.id, lane);
+}
+
+/// Spawn the bounded terminal-run re-adoption for one lane (never blocks the
+/// page render). `done` needs nothing; `queued`/`rendering` on a terminal run
+/// are stale leftovers (e.g. a restart mid-render) — exactly what requeue
+/// re-sends; an attempt genuinely still in flight is deduped by the queue's
+/// in-memory map.
+fn requeue_terminal_screenshot(
+    store: &Store,
+    queue: &orchestrator::ScreenshotQueue,
+    run_id: &str,
+    lane: &Lane,
+) {
+    let Some(url) = lane.impl_url.clone() else {
+        return;
+    };
+    if lane.screenshot_state.as_deref() == Some("done") {
+        return;
+    }
+    let store = store.clone();
+    let queue = queue.clone();
+    let rid = run_id.to_owned();
+    let idx = lane.idx;
+    tokio::spawn(async move {
+        // Bounded retry guard: the newest screenshot_requeue event timestamps
+        // the last re-adoption; inside the cooldown window the view is a no-op.
+        if let Ok(Some(event)) = store
+            .latest_lane_event_of_kind(&rid, idx, EVENT_SCREENSHOT_REQUEUE)
+            .await
+        {
+            if store::now_ms() - event.ts < SCREENSHOT_REQUEUE_COOLDOWN_MS {
+                return;
+            }
+        }
+        let _ = store
+            .append_lane_event(
+                &rid,
+                idx,
+                store::now_ms(),
+                EVENT_SCREENSHOT_REQUEUE,
+                "terminal-run view re-adopted the screenshot render (bounded: at most one \
+                 requeue per lane per hour; the capture gate settles it done or failed)",
+            )
+            .await;
+        queue.requeue(&rid, idx, &url).await;
+    });
+}
 
 #[cfg(test)]
 mod client_ip_tests {
