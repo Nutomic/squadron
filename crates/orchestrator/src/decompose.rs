@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use llm_gateway::{machine_session_id, ChatRequest, MachineLlmClient, DECOMPOSE_MODEL};
+use llm_gateway::{machine_session_id, ChatRequest, MachineLlmClient};
 use prompts::{gate_and_scan_injections, parse, DecomposeOutput, GateOptions, Role};
 use serde_json::{json, Value};
 
@@ -52,9 +52,10 @@ pub async fn decompose_brief(
     client: &MachineLlmClient,
     run_id: &str,
     brief: &str,
+    model: &str,
 ) -> DecomposeOutcome {
     let prompt = prompts::decompose_prompt(brief);
-    let request = ChatRequest::new(DECOMPOSE_MODEL)
+    let request = ChatRequest::new(model)
         .system(&prompt.system)
         .user(&prompt.user);
     // F12 contract: a stable per-path x-opencode-session id; decomposition

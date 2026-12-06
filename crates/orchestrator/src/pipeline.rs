@@ -523,7 +523,7 @@ async fn generate_cases(
             .collect::<Vec<Value>>();
         return (cases, Some(0.0), Vec::new(), None);
     };
-    let outcome = decompose::decompose_brief(llm, run_id, brief).await;
+    let outcome = decompose::decompose_brief(llm, run_id, brief, &ctx.config.impl_model).await;
     (
         outcome.cases,
         outcome.cost,
