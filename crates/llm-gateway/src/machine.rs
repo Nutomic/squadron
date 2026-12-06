@@ -47,7 +47,13 @@ pub struct MachineLlmClient {
 impl MachineLlmClient {
     pub fn new(api_key: impl Into<String>, endpoint: impl Into<String>) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            // A User-Agent is required by some providers' bot filters (e.g.
+            // Together's Cloudflare 403-1010) — requests without one are
+            // blocked before auth.
+            http: reqwest::Client::builder()
+                .user_agent(concat!("squadron-lab/", env!("CARGO_PKG_VERSION")))
+                .build()
+                .unwrap_or_default(),
             endpoint: endpoint.into(),
             api_key: api_key.into(),
             timeout: Duration::from_secs(120),
