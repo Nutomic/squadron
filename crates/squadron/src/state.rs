@@ -92,7 +92,8 @@ impl AppState {
             .flatten()
             .filter(|v| !v.trim().is_empty())?;
         Some(Arc::new(llm_gateway::MachineLlmClient::new(
-            api_key, base_url,
+            api_key,
+            crate::settings::normalize_completions_url(&base_url),
         )))
     }
 
