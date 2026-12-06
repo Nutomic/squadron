@@ -1,4 +1,4 @@
-# sprite-gate — headless-chromium DOM gate
+# domgate — headless-chromium DOM gate
 
 `domgate.sh` is the per-commit gate for the Squadron Lab web UI (test-plan
 level 3): plain HTTP tests cannot catch dynamic-wiring bugs (the shipped
@@ -56,7 +56,7 @@ session (start → gate → kill; scratch stays under the repo `target/` dir):
 PORT=5555 SQLX_OFFLINE=true cargo run -p squadron &          # lab server
 SRV=$!
 # wait for readiness: curl -fsS http://127.0.0.1:5555/ >/dev/null
-./scripts/sprite-gate/domgate.sh http://127.0.0.1:5555 / /runs
+./scripts/domgate/domgate.sh http://127.0.0.1:5555 / /runs
 kill $SRV
 ```
 
@@ -65,7 +65,7 @@ against any static server on `$PORT`:
 
 ```sh
 (cd fixtures/webapp && python3 -m http.server 8080) &
-./scripts/sprite-gate/domgate.sh http://127.0.0.1:8080/
+./scripts/domgate/domgate.sh http://127.0.0.1:8080/
 ```
 
 Targets: the lab server pages, and `fixtures/webapp/` (healthy) /

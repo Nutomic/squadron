@@ -295,9 +295,7 @@ const VALIDATOR_LIST_FIELDS: [&str; 3] = ["features", "bugs", "security"];
 /// the gate rejects as before.
 fn salvage_json(raw: &str) -> Option<&str> {
     let bytes = raw.as_bytes();
-    let Some(mut end) = raw.rfind('}') else {
-        return None;
-    };
+    let mut end = raw.rfind('}')?;
     while end > 0 {
         let mut depth = 0usize;
         let mut start = None;
