@@ -207,12 +207,9 @@ async fn requeue_re_renders_a_failed_lane() {
 async fn requeue_never_double_enqueues_an_in_flight_job() {
     // Deterministic fast-fail render: with chromium auto-detection a CI box
     // HAS a browser, so a real render (launch + navigate) can outlive the
-    // settle loop. Point CHROMIUM_BIN at a nonexistent binary — the test
+    // settle loop. Inject a nonexistent binary via the queue (NOT the
+    // process env — parallel tests in this binary race on it) — the test
     // asserts the settle/attempt bookkeeping, not the render itself.
-    let key = "CHROMIUM_BIN";
-    let prev = std::env::var(key).ok();
-    std::env::set_var(key, "/nonexistent/chromium-for-requeue-test");
-
     let store = Store::connect_in_memory().await.unwrap();
     store.migrate().await.unwrap();
     store.create_run("brief", 3, 0).await.unwrap();
@@ -238,8 +235,11 @@ async fn requeue_never_double_enqueues_an_in_flight_job() {
             Ok::<u16, String>(200)
         })
     });
-    let queue =
-        ScreenshotQueue::with_data_dir(store.clone(), false, data_dir).with_probe_hook(probe);
+    let queue = ScreenshotQueue::with_data_dir(store.clone(), false, data_dir)
+        .with_probe_hook(probe)
+        .with_chromium_bin(std::path::PathBuf::from(
+            "/nonexistent/chromium-for-requeue-test",
+        ));
 
     assert_eq!(
         queue.request(&run.id, 0, "https://example.invalid").await,
@@ -290,10 +290,6 @@ async fn requeue_never_double_enqueues_an_in_flight_job() {
         1,
         "exactly one capture-gate attempt total"
     );
-    match prev {
-        Some(v) => std::env::set_var(key, v),
-        None => std::env::remove_var(key),
-    }
 }
 
 /// F14 regression: in real (non-test) mode the destination directory is
@@ -304,10 +300,6 @@ async fn requeue_never_double_enqueues_an_in_flight_job() {
 /// so this proves the mkdir happens ahead of the render.
 #[tokio::test(flavor = "multi_thread")]
 async fn real_mode_creates_dest_dir_before_render_attempt() {
-    let key = "CHROMIUM_BIN";
-    let prev = std::env::var(key).ok();
-    std::env::set_var(key, "/nonexistent/chromium-for-f14-test");
-
     let store = Store::connect_in_memory().await.unwrap();
     store.migrate().await.unwrap();
     store.create_run("brief", 1, 0).await.unwrap();
@@ -321,7 +313,10 @@ async fn real_mode_creates_dest_dir_before_render_attempt() {
     let probe: orchestrator::StatusProbe =
         Arc::new(|_: String| Box::pin(async { Ok::<u16, String>(200) }));
     let queue = ScreenshotQueue::with_data_dir(store.clone(), false, data_dir.clone())
-        .with_probe_hook(probe);
+        .with_probe_hook(probe)
+        .with_chromium_bin(std::path::PathBuf::from(
+            "/nonexistent/chromium-for-f14-test",
+        ));
     let state = queue
         .ensure_rendered(
             &run.id,
@@ -341,9 +336,4 @@ async fn real_mode_creates_dest_dir_before_render_attempt() {
         dest.parent().unwrap().is_dir(),
         "DATA_DIR/screenshots/<run> was created before the render attempt"
     );
-
-    match prev {
-        Some(v) => std::env::set_var(key, v),
-        None => std::env::remove_var(key),
-    }
 }

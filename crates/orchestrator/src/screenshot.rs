@@ -182,11 +182,16 @@ async fn render_chromium_once(
 /// fails at runtime (launch error only — navigation/render failures are not
 /// retried), the render retries exactly once with the escape hatch. The
 /// returned mode records which configuration actually served the render.
-async fn render_chromium(url: &str, dest: &std::path::Path) -> Result<RenderMode, String> {
-    // Auto-detect: CHROMIUM_BIN env first, then the capture crate's discovery
-    // (system paths + the user-space playwright cache).
-    let bin = match std::env::var_os("CHROMIUM_BIN") {
-        Some(bin) => PathBuf::from(bin),
+async fn render_chromium(
+    url: &str,
+    dest: &std::path::Path,
+    bin_override: Option<PathBuf>,
+) -> Result<RenderMode, String> {
+    // Resolution: queue-level override (tests) → CHROMIUM_BIN env → the
+    // capture crate's discovery (system paths + the user-space playwright
+    // cache).
+    let bin = match bin_override.or_else(|| std::env::var_os("CHROMIUM_BIN").map(PathBuf::from)) {
+        Some(bin) => bin,
         None => capture::locate(None)
             .map_err(|_| "no chromium found (set CHROMIUM_BIN or install chromium)".to_owned())?,
     };
@@ -281,6 +286,9 @@ pub struct ScreenshotQueue {
     /// local lanes by design). Shared with the worker so builder methods
     /// applied after `build` still take effect.
     probe_hook: Arc<std::sync::RwLock<Option<StatusProbe>>>,
+    /// Test-only chromium override (see `with_chromium_bin`). Shared with the
+    /// worker like the probe hook so builders applied after `build` land.
+    chromium_bin: Arc<std::sync::RwLock<Option<PathBuf>>>,
 }
 
 impl ScreenshotQueue {
@@ -307,11 +315,20 @@ impl ScreenshotQueue {
         data_dir: PathBuf,
         hubs: Option<HubRegistry>,
     ) -> Self {
-        Self::build(store, test_mode, data_dir, hubs, None)
+        Self::build(store, test_mode, data_dir, hubs, None, None)
     }
 
     /// F37: test-only probe injection (deterministic dead/alive states
     /// without the network). Production callers leave it unset.
+    /// Test-only chromium override: renders use this binary instead of the
+    /// env/auto-detect resolution. Tests inject a nonexistent path for
+    /// deterministic fast-fail renders without touching the process env
+    /// (parallel tests race on env).
+    pub fn with_chromium_bin(self, bin: PathBuf) -> Self {
+        *self.chromium_bin.write().unwrap_or_else(|p| p.into_inner()) = Some(bin);
+        self
+    }
+
     pub fn with_probe_hook(self, probe: StatusProbe) -> Self {
         *self.probe_hook.write().unwrap_or_else(|p| p.into_inner()) = Some(probe);
         self
@@ -324,6 +341,7 @@ impl ScreenshotQueue {
         data_dir: PathBuf,
         hubs: Option<HubRegistry>,
         probe_hook: Option<StatusProbe>,
+        chromium_bin: Option<PathBuf>,
     ) -> Self {
         let (tx, mut rx) = mpsc::channel::<ScreenshotJob>(128);
         let store_worker = store.clone();
@@ -338,8 +356,10 @@ impl ScreenshotQueue {
         // may run after `build` (tests chain the hook builders), so the worker
         // snapshots the current wiring per job instead of capturing it once
         // at spawn time.
+        let chromium_bin = Arc::new(std::sync::RwLock::new(chromium_bin));
         let probe_cell = Arc::new(std::sync::RwLock::new(probe_hook));
         let probe_worker = probe_cell.clone();
+        let chromium_bin_worker = chromium_bin.clone();
         tokio::spawn(async move {
             // serial: one-at-a-time by nature of single consumer loop
             while let Some(job) = rx.recv().await {
@@ -414,8 +434,12 @@ impl ScreenshotQueue {
                             // F14: create the destination directory before the render
                             // (save_screenshot does not mkdir; a missing
                             // DATA_DIR/screenshots/{run} failed real renders with ENOENT).
+                            let bin_override = chromium_bin_worker
+                                .read()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .clone();
                             let rendered = match ensure_dest_dir(&dest).await {
-                                Ok(()) => render_chromium(&job.url, &dest).await,
+                                Ok(()) => render_chromium(&job.url, &dest, bin_override).await,
                                 Err(e) => Err(e),
                             };
                             match rendered {
@@ -497,6 +521,7 @@ impl ScreenshotQueue {
             notify,
             hubs,
             probe_hook: probe_cell,
+            chromium_bin,
         }
     }
 
