@@ -4,15 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="htmx-config" content='{"includeIndicatorStyles": false}'>
-  <title>{% block title %}Squadron — one prompt, N agents, one winner{% endblock %}</title>
-  <meta name="description" content="Submit one project prompt and N parallel AI agents build it on isolated Sprites — a judge crowns the winner in a live gallery.">
-  <meta property="og:title" content="Squadron — one prompt, N agents, one winner">
-  <meta property="og:description" content="One prompt, N agents build it in parallel on isolated Sprites. A judge crowns the winner.">
-  <meta property="og:type" content="website">
-  <meta property="og:url" content="https://squadron.nutomic.com/">
-  <meta property="og:image" content="https://squadron.nutomic.com/static/og.png">
-  <meta property="og:image:width" content="1200">
-  <meta property="og:image:height" content="630">
+  <title>{% block title %}Squadron Lab — one prompt, N lanes, one winner{% endblock %}</title>
+  <meta name="description" content="Local-first multi-agent web builder: one prompt, N parallel lanes build in their own folder copies, a judge crowns the winner.">
   <meta name="theme-color" content="#4f46e5">
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
   <link rel="stylesheet" href="/static/island.css">
@@ -31,12 +24,8 @@
             <path fill="#8fb4d6" d="M50 34 36 62l14-8 14 8Z" />
           </g>
         </svg>
-        Squadron
+        Squadron Lab
       </a>
-      <nav class="flex items-center gap-1 text-sm" aria-label="Main">
-        <a href="/runs" class="inline-flex items-center min-h-[40px] px-3 rounded-full whitespace-nowrap {% block nav_runs %}text-base-content/70 hover:text-base-content{% endblock %}" {% block nav_runs_attr %}{% endblock %}>Runs</a>
-        <a href="/leaderboard" class="inline-flex items-center min-h-[40px] px-3 rounded-full whitespace-nowrap {% block nav_leaderboard %}text-base-content/70 hover:text-base-content{% endblock %}" {% block nav_leaderboard_attr %}{% endblock %}>Leaderboard</a>
-      </nav>
       <div class="flex-1"></div>
       <a href="/settings" title="Settings" aria-label="Settings"
         class="inline-flex items-center min-h-[40px] px-3 text-base-content/70 hover:text-base-content whitespace-nowrap">
@@ -59,13 +48,12 @@
     <div class="max-w-7xl mx-auto px-1 py-2 flex flex-wrap items-center gap-x-4 gap-y-2 text-[13px] text-base-content/65 sm:px-4 sm:py-5">
       <nav class="flex items-center gap-x-1 gap-y-1" aria-label="Footer">
         <a href="/" class="inline-flex items-center min-h-[40px] px-3 hover:text-base-content">New run</a>
-        <a href="/runs" class="inline-flex items-center min-h-[40px] px-3 hover:text-base-content">Runs</a>
-        <span class="ml-1">One prompt, many agents in parallel</span>
+        <span class="ml-1">One prompt, many lanes in parallel — local first</span>
       </nav>
       <div class="flex-1"></div>
       <span class="mono-num !text-[11px] text-base-content/70 flex items-center gap-2 pr-3 sm:pr-0">
         <span class="inline-block w-1.5 h-1.5 rounded-full bg-success"></span>
-        squadron v1.4 &middot; all systems normal
+        squadron lab &middot; nothing leaves this machine
       </span>
     </div>
   </footer>

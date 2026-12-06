@@ -20,14 +20,14 @@
 
 <div class="max-w-7xl mx-auto px-4 py-8 grid gap-6 lg:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)] items-start">
   <div class="flex flex-col gap-6 min-w-0">
-    {% if let Some(url) = impl_url %}
+    {% if let Some(url) = proxy_url %}
     <section>
       <div class="browser-frame">
         <div class="browser-frame-bar">
           <span class="browser-dot bg-[#FECACA]"></span>
           <span class="browser-dot bg-[#FEF3C7]"></span>
           <span class="browser-dot bg-[#DCFCE7]"></span>
-          <a class="browser-url hover:border-primary hover:text-primary" href="{{ url }}" target="_blank" rel="noopener noreferrer">{{ url }}</a>
+          <a class="browser-url hover:border-primary hover:text-primary" href="{{ url }}" target="_blank" rel="noopener noreferrer">{% if let Some(raw) = impl_url %}{{ raw }}{% else %}{{ url }}{% endif %}</a>
         </div>
         <iframe
           src="{{ url }}"
@@ -35,7 +35,7 @@
           referrerpolicy="no-referrer"
           class="w-full h-[560px] bg-white border-0"></iframe>
       </div>
-      <p class="text-[12px] text-base-content/45 mt-2">If the preview stays blank, the lane may have expired — open the live URL from the address bar above.</p>
+      <p class="text-[12px] text-base-content/45 mt-2">If the preview stays blank, the lane's dev server may have been culled (60s view TTL) — it restarts on demand; open the link from the address bar above.</p>
     </section>
     {% endif %}
 

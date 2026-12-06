@@ -38,6 +38,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db_url = std::env::var("SQUADRON_DB_URL")
         .unwrap_or_else(|_| format!("sqlite:{}?mode=rwc", data_dir.join("squadron.db").display()));
     let store = Store::connect_with_migrations(&db_url).await?;
+    let store_for_reaper = store.clone();
 
     let mut config = PipelineConfig::default();
     config.data_dir = data_dir;
@@ -51,6 +52,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // F24: crash-safe queue pickup — runs left `queued` in the DB by a
     // restart re-enter the FIFO queue before the server accepts requests.
     state.pickup_queued_runs().await;
+    // Decision 7: the lane-server cull reaper (TTL expiry → process tree
+    // killed, impl_url cleared, UI event logged).
+    state.lanes.clone().spawn_cull_loop(store_for_reaper).await;
     let app = router(Arc::new(state));
 
     // Local-first server: binds 127.0.0.1:5555 by default (PORT env

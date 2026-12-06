@@ -372,6 +372,88 @@ body {
   }
 }
 
+/* ---------------------------------------------------------------
+   Decision 9 runs card grid: newest → oldest as cards; chain
+   children sit to the RIGHT of their parent (generations read
+   left → right). Horizontal scroll snaps to the card columns.
+   --------------------------------------------------------------- */
+.runs-scroll {
+  overflow-x: auto;
+  scroll-snap-type: x proximity;
+  scroll-padding-left: 4px;
+  padding-bottom: 8px;
+}
+.runs-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: min-content;
+}
+.chain-row {
+  display: flex;
+  gap: 14px;
+  align-items: stretch;
+  min-width: min-content;
+}
+.chain-col {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 260px;
+  max-width: 340px;
+  flex: 0 0 auto;
+  scroll-snap-align: start;
+  border-left: 1px solid #efeff1;
+  padding-left: 14px;
+}
+.run-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: #ffffff;
+  border: 1px solid #e4e4e7;
+  border-radius: 12px;
+  padding: 12px;
+  text-decoration: none;
+  color: inherit;
+  transition: border-color 150ms ease;
+}
+.run-card:hover {
+  border-color: #4f46e5;
+}
+.run-thumb {
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  object-fit: cover;
+  border-radius: 8px;
+  background: #f7f7f8;
+}
+.run-thumb-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background:
+    linear-gradient(45deg, #f7f7f8 25%, transparent 25%, transparent 75%, #f7f7f8 75%),
+    linear-gradient(45deg, #f7f7f8 25%, #efeff1 25%, #efeff1 75%, #f7f7f8 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 8px 8px;
+}
+.run-brief {
+  font-size: 13px;
+  line-height: 1.5;
+  color: #18181b;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.run-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+
 /* Dialog / popover elevation only — hierarchy stays 1px borders */
 .modal-box {
   box-shadow: 0 8px 24px rgb(0 0 0 / 0.08);

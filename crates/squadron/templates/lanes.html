@@ -1,0 +1,62 @@
+<!-- The fragment carries its own poll attributes: after each outerHTML swap
+     htmx re-initializes the new root, so the 5s heartbeat never stops. -->
+<div id="lanes-grid" hx-get="{{ lanes_url }}" hx-trigger="load, every 5s" hx-swap="outerHTML">
+  <div class="flex items-center gap-2 mb-4">
+    <span class="chip chip-neutral chip-no-dot">{{ status }}</span>
+  </div>
+  {% if lanes.is_empty() %}
+  <div class="empty-runs flex flex-col items-center gap-3 text-center py-16">
+    <p class="text-base font-medium text-base-content">No lanes in this run</p>
+    <p class="text-sm text-base-content/50">The judge has nothing to score yet.</p>
+  </div>
+  {% else %}
+  <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6 items-start">
+    {% for lane in lanes %}
+    <div class="card bg-base-100 border border-base-300 rounded-xl p-0 overflow-hidden {% if lane.is_winner %}lane-card-winner{% endif %}">
+      {% if lane.is_winner %}
+      <div class="win-ribbon">winner</div>
+      {% endif %}
+      {% if let Some(thumb) = lane.thumb_url %}
+      <a href="{{ lane.detail_url }}"><img class="w-full aspect-[16/10] object-cover" src="{{ thumb }}" alt="lane screenshot" loading="lazy"></a>
+      {% else %}
+      <div class="aspect-[16/10] bg-base-200 flex items-center justify-center">
+        <span class="text-[12px] text-base-content/40">screenshot {{ lane.thumb_state }}</span>
+      </div>
+      {% endif %}
+      <div class="p-4 flex flex-col gap-3">
+        <div class="flex items-center justify-between gap-2">
+          <span class="flex items-center gap-2 min-w-0">
+            <span class="lane-dot lane-hue-{{ lane.idx % 6 }}" aria-hidden="true"></span>
+            <span class="font-medium text-[14px] truncate">{{ lane.label }}</span>
+          </span>
+          <span class="chip {{ lane.state_chip }}">{{ lane.state }}</span>
+        </div>
+        <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-base-content/60">
+          {% if !lane.model.is_empty() %}<span class="mono-num">{{ lane.model }}</span>{% endif %}
+          <span class="mono-num">{{ lane.cost }}</span>
+          {% if let Some(v) = lane.val_verdict %}<span class="chip {% if v == "pass" %}chip-success{% else %}chip-error{% endif %} chip-no-dot">{{ v }}</span>{% endif %}
+          {% if let Some(q) = lane.val_quality %}<span class="mono-num">quality {{ q }}</span>{% endif %}
+        </div>
+        {% if let Some(err) = lane.error %}
+        <p class="text-[12px] text-error/80 whitespace-pre-wrap">{{ err }}</p>
+        {% else if !lane.val_summary.is_empty() %}
+        <p class="text-[12px] text-base-content/55 leading-relaxed">{{ lane.val_summary }}</p>
+        {% endif %}
+        {% if let Some(port) = lane.server_port %}
+        <span class="chip chip-success chip-no-dot" title="dev server live through the proxy">server :{{ port }}</span>
+        {% else if let Some(note) = lane.server_note %}
+        <span class="text-[11px] text-base-content/45">{{ note }}</span>
+        {% endif %}
+        <div class="flex flex-wrap gap-2 mt-1">
+          <a href="{{ lane.detail_url }}" class="btn btn-outline btn-xs rounded-full border-base-300 hover:border-primary hover:text-primary">details</a>
+          <a href="{{ lane.source_url }}" class="btn btn-outline btn-xs rounded-full border-base-300 hover:border-primary hover:text-primary">source</a>
+          {% if let Some(live) = lane.live_url %}
+          <a href="{{ live }}" target="_blank" rel="noopener noreferrer" class="btn btn-outline btn-xs rounded-full border-base-300 hover:border-primary hover:text-primary">live</a>
+          {% endif %}
+        </div>
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+  {% endif %}
+</div>

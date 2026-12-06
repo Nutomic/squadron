@@ -1,6 +1,7 @@
 mod api;
 mod csrf;
 mod fixture;
+pub mod lifecycle;
 mod ratelimit;
 mod security;
 mod settings;

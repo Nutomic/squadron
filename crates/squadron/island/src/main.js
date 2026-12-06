@@ -1,22 +1,10 @@
 import { mount } from 'svelte';
 import './app.css';
-import Gallery from './Gallery.svelte';
 import LaunchDialog from './LaunchDialog.svelte';
 
-const el = document.getElementById('island');
-if (el) {
-  el.innerHTML = '';
-  mount(Gallery, {
-    target: el,
-    props: {
-      runId: el.dataset.runId,
-      eventsUrl: el.dataset.eventsUrl,
-      snapshotUrl: el.dataset.snapshotUrl,
-      initialStatus: el.dataset.runStatus
-    }
-  });
-}
-
+// Decision 11: htmx polling everywhere — the Svelte island is ONLY the
+// launch dialog now (the runs grid and the lanes view are server-rendered
+// htmx fragments; no SSE).
 const launch = document.getElementById('launch-island');
 if (launch) {
   launch.innerHTML = '';
