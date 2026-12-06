@@ -38,6 +38,10 @@ pub struct AppState {
     /// /proc port registration, restarts-on-demand). Viewed/proxied lane
     /// servers register here.
     pub lanes: Arc<LaneManager>,
+    /// Polled-fragment dedup: the last body hash served per fragment key.
+    /// Per-app-instance (not global) so tests stay isolated; unchanged
+    /// fragments answer 204 and htmx skips the swap.
+    pub fragment_cache: Arc<std::sync::Mutex<HashMap<String, u64>>>,
 }
 
 impl AppState {
@@ -69,6 +73,7 @@ impl AppState {
             pipeline_harness,
             limiter: RunLimiter::new(RunLimits::from_env()),
             lanes: Arc::new(LaneManager::new()),
+            fragment_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 

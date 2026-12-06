@@ -1,6 +1,6 @@
 use askama::Template;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Json, Path, Request, State};
+use axum::extract::{ConnectInfo, Json, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{Html as HtmlResponse, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -94,6 +94,10 @@ pub struct IndexTemplate {
     pub lane_counts: Vec<LaneCountOption>,
     /// Review F3 #3: double-submit CSRF token, also set as a cookie.
     pub csrf_token: String,
+    /// Decision 6: seeded continuation (empty strings/-1 = fresh run).
+    pub seed_run_id: String,
+    pub seed_lane_idx: i64,
+    pub seed_prompt: String,
 }
 
 /// One lane-count dropdown option: `auto` first (rendered statically in the
@@ -106,10 +110,35 @@ pub struct LaneCountOption {
 /// UI decision 12: first start (no `base_url` in the SQLite config) — the
 /// home page shows the settings panel instead of the launch form; afterwards
 /// the gear button in the header reopens the panel.
-async fn index(State(state): State<SharedState>) -> Response {
+async fn index(
+    State(state): State<SharedState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
     if !crate::settings::has_endpoint(&state.store).await {
         return crate::settings::first_start_page(&state).await;
     }
+    // Decision 6: /?continue=<run_id>:<lane_idx> — a manually kept lane seeds
+    // the NEXT run. The home page prefills the prompt (editable) and carries
+    // the seed context through preview → confirm; the launched run is
+    // chained (base_run_id/chain_id) and starts from the lane's folder copy.
+    let seed = query
+        .get("continue")
+        .and_then(|raw| raw.split_once(':'))
+        .filter(|(run_id, lane)| valid_id(run_id) && !lane.is_empty())
+        .and_then(|(run_id, lane_idx)| {
+            let lane_idx = lane_idx.parse::<i64>().ok()?;
+            Some((run_id.to_owned(), lane_idx))
+        });
+    let (seed_run_id, seed_lane_idx, seed_prompt) = match &seed {
+        Some((run_id, lane_idx)) => {
+            let prompt = match get_run(&state, run_id).await {
+                Some(parent) => parent.brief,
+                None => String::new(),
+            };
+            (run_id.clone(), *lane_idx, prompt)
+        }
+        None => (String::new(), -1, String::new()),
+    };
     let token = csrf::new_token();
     let tpl = IndexTemplate {
         lane_counts: (1..=MAX_WORKERS)
@@ -123,6 +152,9 @@ async fn index(State(state): State<SharedState>) -> Response {
             })
             .collect(),
         csrf_token: token.clone(),
+        seed_run_id,
+        seed_lane_idx,
+        seed_prompt,
     };
     let mut res = HtmlResponse(tpl.render().unwrap_or_default()).into_response();
     let (name, value) = csrf::set_cookie_header(&token);
@@ -155,6 +187,11 @@ pub struct ConfirmBody {
     /// auto). When present, the submitted cases must be exactly N — the
     /// explicit dropdown is an exact lane count, not a hint.
     pub lane_count: Option<usize>,
+    /// Decision 6: seeded continuation — the run this one continues from
+    /// (base_run_id) and the kept lane index. When present the submitted
+    /// brief drives ONE lane starting from the kept lane's folder copy.
+    pub seed_run_id: Option<String>,
+    pub seed_lane_idx: Option<i64>,
     /// Squadron Lab: the web project on disk this run iterates on (absolute
     /// path to an existing folder). Every lane gets its own copy.
     pub target_dir: Option<String>,
@@ -418,6 +455,68 @@ async fn confirm(
             Some(path)
         }
     };
+    // Decision 6: a seeded confirmation overrides the target and chains the
+    // run — the submitted brief drives ONE lane starting from the kept copy.
+    if !body.seed_run_id.as_deref().unwrap_or_default().is_empty() {
+        let seed_run_id = body.seed_run_id.as_deref().unwrap_or_default().to_owned();
+        let seed_lane_idx = body.seed_lane_idx.unwrap_or(-1);
+        if !valid_id(&seed_run_id) {
+            return (StatusCode::BAD_REQUEST, "invalid seed run id").into_response();
+        }
+        let Some(parent) = get_run(&state, &seed_run_id).await else {
+            return not_found();
+        };
+        let Ok(lanes) = state.store.list_lanes(&parent.id).await else {
+            return not_found();
+        };
+        let Some(lane) = lanes.iter().find(|lane| lane.idx == seed_lane_idx) else {
+            return (StatusCode::BAD_REQUEST, "no such lane in the seed run").into_response();
+        };
+        let Some(raw_path) = lane
+            .local_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        else {
+            return (
+                StatusCode::BAD_REQUEST,
+                "the lane has no folder copy to continue from",
+            )
+                .into_response();
+        };
+        let target_dir = std::path::PathBuf::from(raw_path);
+        if !target_dir.is_dir() {
+            return (
+                StatusCode::BAD_REQUEST,
+                "the lane's folder copy is gone from disk",
+            )
+                .into_response();
+        }
+        let chain_id = parent
+            .chain_id
+            .clone()
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| parent.id.clone());
+        let brief_for_seed = if brief.is_empty() {
+            parent.brief.clone()
+        } else {
+            brief
+        };
+        return match state
+            .start_chained_run(brief_for_seed, target_dir, parent.id.clone(), chain_id)
+            .await
+        {
+            Ok(run) => {
+                state.limiter.record(&ip, &run.id);
+                (
+                    StatusCode::CREATED,
+                    Json(json!({"run_id": run.id, "n_lanes": run.n_lanes})),
+                )
+                    .into_response()
+            }
+            Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+        };
+    }
     // F24: the submitted cases DRIVE the pipeline — one execution path with
     // decomposed runs (run row + lanes + slot accounting + start/enqueue).
     match state.start_pipeline_cases(brief, cases, target_dir).await {
@@ -512,11 +611,30 @@ fn run_status_chip(status: &str) -> &'static str {
 }
 
 /// The polled card-grid fragment (5s htmx poll on the home page).
-async fn runs_cards(State(state): State<SharedState>) -> HtmlResponse<String> {
+async fn runs_cards(State(state): State<SharedState>) -> Response {
     let tpl = RunsCardsTemplate {
         groups: load_chain_groups(&state.store).await,
     };
-    HtmlResponse(tpl.render().unwrap_or_default())
+    fragment_response(&state, "runs-cards", tpl.render().unwrap_or_default())
+}
+
+/// Polled-fragment dedup (decision 11 side effect): when the rendered
+/// fragment is byte-identical to the last one served, respond 204 so htmx
+/// skips the swap entirely. Replacing the DOM under a resting cursor every
+/// 5 s caused the hover-highlight blink and swallowed card clicks. The cache
+/// lives on the app state (per instance), keeping tests isolated.
+fn fragment_response(state: &AppState, cache_key: &str, body: String) -> Response {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    body.hash(&mut hasher);
+    let hash = hasher.finish();
+    let mut served = state.fragment_cache.lock().expect("fragment cache mutex");
+    if served.get(cache_key) == Some(&hash) {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    served.insert(cache_key.to_owned(), hash);
+    HtmlResponse(body).into_response()
 }
 
 /// Build the chain layout. Runs list newest → oldest (the store's ORDER BY);
@@ -635,9 +753,6 @@ pub struct LanesTemplate {
     /// re-carries the polling attributes, so the 5s heartbeat never stops.
     pub lanes_url: String,
     pub run_id: String,
-    /// Decision 6: fresh double-submit CSRF token for the per-lane
-    /// "continue from this lane" forms (also set as a cookie on the response).
-    pub seed_csrf: String,
     pub lanes: Vec<LaneCardView>,
 }
 
@@ -743,20 +858,17 @@ async fn lanes_fragment(State(state): State<SharedState>, Path(run_id): Path<Str
         }
     }
     let lanes = build_lane_cards(&state, &run).await;
-    // Decision 6: fresh double-submit token for the per-lane seed forms —
-    // also set as a cookie so the POST /runs/seed check passes.
-    let seed_csrf = crate::csrf::new_token();
+    // Dedup the fragment: unchanged lanes must never re-swap the DOM (the
+    // 5 s poll replacing content under a resting cursor caused the
+    // hover-highlight blink and swallowed card clicks).
+    let cache_key = format!("lanes:{}", run.id);
     let tpl = LanesTemplate {
         status: run.status.clone(),
         lanes_url: format!("/{}/lanes", run.id),
         run_id: run.id.clone(),
-        seed_csrf,
         lanes,
     };
-    let mut response = HtmlResponse(tpl.render().unwrap_or_default()).into_response();
-    let (name, value) = crate::csrf::set_cookie_header(&tpl.seed_csrf);
-    response.headers_mut().insert(name, value);
-    response
+    fragment_response(&state, &cache_key, tpl.render().unwrap_or_default())
 }
 
 /// Decision 6: seed a follow-up run from a manually kept lane — the human

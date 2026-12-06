@@ -213,7 +213,6 @@ async fn fixture_lanes() -> Response {
         status: snap.run.status.clone(),
         lanes_url: "/__fixtures/lanes".to_owned(),
         run_id: snap.run.id.clone(),
-        seed_csrf: String::new(),
         lanes,
     };
     Html(tpl.render().unwrap_or_default()).into_response()

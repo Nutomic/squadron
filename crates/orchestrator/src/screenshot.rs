@@ -183,9 +183,13 @@ async fn render_chromium_once(
 /// retried), the render retries exactly once with the escape hatch. The
 /// returned mode records which configuration actually served the render.
 async fn render_chromium(url: &str, dest: &std::path::Path) -> Result<RenderMode, String> {
-    let bin = std::env::var_os("CHROMIUM_BIN")
-        .map(PathBuf::from)
-        .ok_or_else(|| "CHROMIUM_BIN not set; no chromium available".to_owned())?;
+    // Auto-detect: CHROMIUM_BIN env first, then the capture crate's discovery
+    // (system paths + the user-space playwright cache).
+    let bin = match std::env::var_os("CHROMIUM_BIN") {
+        Some(bin) => PathBuf::from(bin),
+        None => capture::locate(None)
+            .map_err(|_| "no chromium found (set CHROMIUM_BIN or install chromium)".to_owned())?,
+    };
     if no_sandbox_env() {
         tracing::warn!(
             "SQUADRON_CHROMIUM_NO_SANDBOX=1: launching headless Chromium WITHOUT its sandbox \

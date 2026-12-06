@@ -130,13 +130,16 @@ async fn index_renders_form_chips_dropdown_and_dialog_island() {
     assert!(html.contains("data-csrf-token"));
     // Decision 9: the lane-count dropdown with `auto` first, then 1..=8.
     assert!(html.contains(r#"id="lane-count""#));
-    assert!(html.contains(r#"<option value="auto">auto — the planner decides</option>"#));
+    assert!(html.contains(r#"<option value="auto">lanes: auto</option>"#));
     assert!(html.contains(r#"<option value="1">1 lane</option>"#));
     assert!(html.contains(r#"<option value="8">8 lanes</option>"#));
     assert!(!html.contains(r#"<option value="9""#), "hard cap is 8");
-    assert!(html.contains("Netscape-era"));
-    assert!(html.contains("arcade"));
-    assert!(html.contains("Sprite product"));
+    assert!(html.contains(r#"id="target-dir""#));
+    // Desktop-app layout: no sample chips.
+    assert!(
+        !html.contains("chip-sample"),
+        "samples were removed from the landing page"
+    );
     // The runs card grid mounts on the home page (decision 9) and polls the
     // fragment every 5s (decision 11 — htmx polling only).
     assert!(html.contains(r#"id="runs-list""#));
@@ -1317,8 +1320,8 @@ async fn full_csp_snapshot_and_inline_script_escaped() {
     );
 }
 
-/// Review F15: the deployed surface round — empty-state placement, sample
-/// chip labels, robots.txt, HSTS, Secure CSRF cookie.
+/// Review F15: the deployed surface round — empty-state placement,
+/// robots.txt, HSTS, Secure CSRF cookie.
 #[tokio::test]
 async fn runs_cards_empty_state_renders_outside_a_table() {
     let (app, _) = app().await;
@@ -1428,7 +1431,7 @@ async fn status_badges_render_judged_partial_and_failed() {
 }
 
 #[tokio::test]
-async fn index_sample_chips_use_complete_short_labels() {
+async fn index_has_no_sample_chips() {
     let (app, _) = app().await;
     let res = app
         .clone()
@@ -1436,12 +1439,9 @@ async fn index_sample_chips_use_complete_short_labels() {
         .await
         .unwrap();
     let html = body_string(res.into_body()).await;
-    assert!(html.contains("Netscape homepage ×5 colors"));
-    assert!(html.contains("Sprite marketing site (Svelte or React)"));
-    assert!(html.contains("Pong or Tetris or Space Invaders"));
     assert!(
-        !html.contains("&gt;..."),
-        "chips must not be ellipsis-truncated"
+        !html.contains("chip-sample") && !html.contains("data-brief"),
+        "the samples row was removed from the landing page"
     );
 }
 
@@ -1456,8 +1456,10 @@ async fn index_helper_line_explains_or_and_count_splitting() {
         .await
         .unwrap();
     let html = body_string(res.into_body()).await;
-    assert!(html.contains(r#"splits "or"s and counts into parallel worker prompts"#));
-    assert!(html.contains(r#"text-base-content/65"#));
+    assert!(
+        html.contains(r#"splits &quot;or&quot;s and counts into parallel worker prompts"#),
+        "the split explanation lives on as the prompt textarea's title hint"
+    );
 }
 
 #[tokio::test]

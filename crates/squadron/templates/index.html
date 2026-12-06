@@ -8,10 +8,15 @@
   <form id="launch-form" class="max-w-7xl mx-auto px-4 py-3 flex flex-col gap-2 w-full">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <div class="flex flex-col gap-2 w-full">
+      {% if !seed_run_id.is_empty() %}
+      <p class="chip chip-no-dot chip-warning !whitespace-normal" title="This run starts from the kept lane's folder copy and is chained to it">
+        Continuing run <span class="mono-num">{{ seed_run_id }}</span> lane {{ seed_lane_idx }} — edit the prompt, then launch. One lane, starting from that lane's folder copy.
+      </p>
+      {% endif %}
       <textarea id="brief" name="brief" rows="2" required
         class="textarea textarea-bordered w-full bg-base-100 border-[#E4E4E7] rounded-lg text-sm leading-relaxed placeholder:text-base-content/60 focus:border-primary focus:outline-none resize-none"
         placeholder="Describe the web project to build — one prompt, N parallel lanes, a judge crowns the winner."
-        title="The planner splits &quot;or&quot;s and counts into parallel worker prompts — each is one lane building in its own folder copy."></textarea>
+        title="The planner splits &quot;or&quot;s and counts into parallel worker prompts — each is one lane building in its own folder copy.">{% if !seed_prompt.is_empty() %}{{ seed_prompt }}{% endif %}</textarea>
       <div class="flex flex-wrap lg:flex-nowrap items-center gap-2">
         <input id="target-dir" name="target_dir" type="text" spellcheck="false"
           placeholder="Target folder (optional) — /path/to/web/project"
@@ -29,7 +34,7 @@
     </div>
   </form>
   <!-- Wave C: prompt-editing dialog island (preview + confirm, client-side) -->
-  <div id="launch-island" class="contents" data-csrf-token="{{ csrf_token }}"></div>
+  <div id="launch-island" class="contents" data-csrf-token="{{ csrf_token }}"{% if !seed_run_id.is_empty() %} data-seed-run-id="{{ seed_run_id }}" data-seed-lane-idx="{{ seed_lane_idx }}"{% endif %}></div>
 </section>
 
 <section class="max-w-7xl mx-auto px-4 pt-4 pb-8 w-full">

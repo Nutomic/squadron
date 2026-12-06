@@ -10,6 +10,18 @@
 
   const MAX_WORKERS = 8;
 
+  // Decision 6: seeded continuation — read once from the island's data attrs.
+  // A seeded run skips planning: one lane, chained to the seed run.
+  let seedRunId = $state('');
+  let seedLaneIdx = $state(-1);
+
+  function readSeed() {
+    const island = document.getElementById('launch-island');
+    seedRunId = island?.dataset?.seedRunId ?? '';
+    seedLaneIdx = Number(island?.dataset?.seedLaneIdx ?? -1);
+  }
+  let seeded = $derived(seedRunId !== '');
+
   let previewing = $state(false);
   let confirming = $state(false);
   let error = $state('');
@@ -37,10 +49,18 @@
   });
 
   async function preview() {
+    readSeed();
     const textarea = document.getElementById('brief');
     brief = textarea?.value?.trim() ?? '';
     if (!brief) {
       textarea?.focus();
+      return;
+    }
+    if (seeded) {
+      // Seeded continuation: no decomposition — one lane from the kept copy.
+      cases = [{ label: 'continued lane', impl_prompt: brief }];
+      error = '';
+      openDialog();
       return;
     }
     const select = document.getElementById('lane-count');
@@ -112,8 +132,10 @@
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           brief,
-          lane_count: laneCount,
+          lane_count: seeded ? 1 : laneCount,
           target_dir: targetDir || undefined,
+          seed_run_id: seeded ? seedRunId : undefined,
+          seed_lane_idx: seeded ? seedLaneIdx : undefined,
           csrf_token: csrfToken ?? '',
           cases: cases.map((c) => ({ label: c.label, impl_prompt: c.impl_prompt }))
         })
@@ -189,9 +211,11 @@
           <h2 class="mt-1 text-lg font-semibold tracking-tight">Review the plan</h2>
           <p class="mt-1 text-[13px] text-base-content/60">
             Each worker is one parallel lane — it builds its own copy on this
-            machine. {locked
-              ? `Exactly ${cases.length} lane${cases.length === 1 ? '' : 's'} was requested — the count is locked.`
-              : 'Edit, delete or add workers; a judge crowns the winner.'}
+            machine. {seeded
+              ? `Continuing from the kept lane's folder copy — one chained lane.`
+              : locked
+                ? `Exactly ${cases.length} lane${cases.length === 1 ? '' : 's'} was requested — the count is locked.`
+                : 'Edit, delete or add workers; a judge crowns the winner.'}
           </p>
         </div>
         <span class="chip chip-no-dot chip-neutral flex-none">{cases.length}/{MAX_WORKERS}</span>
