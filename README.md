@@ -1,6 +1,6 @@
-# Squadron Lab
+# Squadron
 
-Squadron Lab is a **local** multi-agent web-builder harness: point it at an
+Squadron is a **local** multi-agent web-builder harness: point it at an
 OpenAI-compatible inference endpoint (configured once in the settings panel,
 stored in SQLite) and a web project folder on disk, submit one goal prompt,
 and N agent lanes each work on their own copy of the project in parallel.

@@ -6,7 +6,7 @@ use orchestrator::PipelineConfig;
 use squadron::{router, static_dir, AppState};
 use store::Store;
 
-/// Squadron Lab data root: `SQUADRON_DATA` env, default
+/// Data root: `SQUADRON_DATA` env, default
 /// `~/.local/share/squadron-lab`, holding `squadron.db` and
 /// `runs/<run_id>/lanes/<n>/` folder copies.
 fn data_root() -> PathBuf {
